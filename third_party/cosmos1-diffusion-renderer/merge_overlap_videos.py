@@ -68,7 +68,7 @@ def average_images(image_paths):
         base_array += np.array(img, dtype=np.float64)
 
     # Average
-    avg_array = (base_array / len(image_paths)).astype(np.uint8)
+    avg_array = np.round(base_array / len(image_paths)).astype(np.uint8)
     return Image.fromarray(avg_array)
 
 

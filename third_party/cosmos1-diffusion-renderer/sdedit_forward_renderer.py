@@ -848,7 +848,7 @@ def main():
     # Convert from [1, 3, T, H, W] to [T, H, W, 3] in uint8 format
     # Match the forward renderer's conversion process (diffusion_renderer_pipeline.py:175-176)
     refined_video = (1.0 + refined_video).clamp(0, 2) / 2  # Normalize to [0, 1]
-    refined_video = (refined_video[0].permute(1, 2, 3, 0) * 255).to(torch.uint8).cpu().numpy()
+    refined_video = (refined_video[0].permute(1, 2, 3, 0) * 255).round().to(torch.uint8).cpu().numpy()
 
     # Save video
     t_save = time.time()

@@ -5,7 +5,7 @@ import re
 import shlex
 import subprocess
 import time
-from typing import Dict, Iterable, List
+from typing import Dict, Iterable, List, Tuple
 
 try:
     from tools.env_config import (
@@ -235,6 +235,15 @@ def _as_bool(value: object, default: bool = False) -> bool:
         if lowered in {"0", "false", "no", "off"}:
             return False
     return bool(value)
+
+
+def _gen_render_split(cfg) -> Tuple[float | None, float]:
+    """Optional post-step: low band of Gen. Render + (gated) high band of the raw PBR render."""
+    k = cfg.get("gen_render_split_k", None)
+    sigma = float(cfg.get("gen_render_split_sigma", 4.0))
+    if k is None or str(k).strip().lower() in {"", "none", "null", "off"}:
+        return None, sigma
+    return float(k), sigma
 
 
 def _cam_tokens(cam_ids: object) -> List[str]:
@@ -503,6 +512,9 @@ def _materialize_config(args) -> tuple[Dict[str, object], Dict[str, object]]:
 
     _set_render_targets_from_cli(cfg, args.render_target, args.view_source)
     _apply_stage_env_overrides(cfg, args.stage_env)
+    for key in ("gen_render_strengths", "gen_render_split_k", "gen_render_split_sigma"):
+        if getattr(args, key, None) is not None:
+            cfg[key] = getattr(args, key)
     return cfg, {"static_preset": static_preset, "dynamic_context": dynamic_context}
 
 
@@ -647,6 +659,10 @@ def _enabled_render_targets(
 
         raw_root = os.path.join(output_root, "raw_render")
         gen_root = os.path.join(output_root, f"refined_render_w{gen_render_tag}_sky")
+        gen_sky_video_root = os.path.join(gen_root, "videos")
+        split_k, split_sigma = _gen_render_split(cfg)
+        if split_k is not None:
+            gen_root = os.path.join(output_root, f"refined_render_w{gen_render_tag}_sky_split_k{_strength_tag(split_k)}_s{_strength_tag(split_sigma)}")
         targets.append({
             "name": name,
             "source": source,
@@ -661,6 +677,8 @@ def _enabled_render_targets(
             "metric_dir": os.path.join(run_root, "metrics", target_label),
             "gen_root": gen_root,
             "gen_video_root": os.path.join(gen_root, "videos"),
+            "gen_sky_video_root": gen_sky_video_root,
+            "gen_split": None if split_k is None else {"k": split_k, "sigma": split_sigma},
             "postfix": postfix,
             "video_root": os.path.join(output_root, "videos"),
             "source_env": source_env,
@@ -1064,7 +1082,39 @@ def _default_stage_commands(cfg) -> Dict[str, str]:
             gen_render_run,
             f"bash {sdedit_script} sky",
             ")",
+            _gen_render_split_command(target),
         ])
+
+    def _gen_render_split_command(target: Dict[str, object]) -> str:
+        split = target.get("gen_split")
+        if not split:
+            return ""
+        tile_cam_order = _metric_tile_cam_order(cam_ids)
+        commands = [
+            "&&",
+            gen_render_python,
+            "tools/prepare_metric_videos.py",
+            f"--input_root {_quote(target['raw_root'])}",
+            f"--output_root {_quote(target['raw_metric_root'])}",
+            f"--cam_ids {cam_ids}",
+            f"--tile_cam_order {tile_cam_order}" if tile_cam_order else "",
+        ]
+        for cam in _cam_tokens(cam_ids):
+            sky_cam_dir = os.path.join(str(target["gen_sky_video_root"]), cam)
+            out_cam_dir = os.path.join(str(target["gen_video_root"]), cam)
+            commands += [
+                "&&",
+                gen_render_python,
+                "tools/freqsplit_gen_render.py",
+                f"--gen_video {_quote(os.path.join(sky_cam_dir, 'pbr_rgb.mp4'))}",
+                f"--raw_video {_quote(os.path.join(str(target['raw_metric_root']), cam, 'pbr_rgb.mp4'))}",
+                f"--output_video {_quote(os.path.join(out_cam_dir, 'pbr_rgb.mp4'))}",
+                f"--sigma {split['sigma']}",
+                f"--gate_k {split['k']}",
+                # intrinsic videos are not touched by the split; link them so intrinsic metrics still find them
+                f"&& for f in {_quote(sky_cam_dir)}/*.mp4; do [ \"$(basename \"$f\")\" = pbr_rgb.mp4 ] || ln -sf \"$f\" {_quote(out_cam_dir)}/; done",
+            ]
+        return _join(commands)
 
     def _metric_base_args() -> str:
         return _join([
@@ -1636,6 +1686,9 @@ def main() -> None:
     parser.add_argument("--external_relight_scene_idx", default=None, help="Self shifted/external relight scene name. Default: relight_scene_idx.")
     parser.add_argument("--view_source", choices=["main", "external"], default=None, help="Compatibility selector. external maps to shifted_recon unless --render_target is set.")
     parser.add_argument("--render_target", action="append", default=[], choices=RENDER_TARGET_NAMES + ["all"], help="Enabled render target. Repeat for multiple targets. Default comes from preset.")
+    parser.add_argument("--gen_render_strengths", default=None, help="Override Gen. Render SDEdit strength(s); start step = int(15 * strength).")
+    parser.add_argument("--gen_render_split_k", default=None, help="Enable the Gen. Render frequency split with this high-band gate strength (0 = plain split). Default: off.")
+    parser.add_argument("--gen_render_split_sigma", default=None, help="Gaussian sigma in pixels for the Gen. Render frequency split. Default: 4.")
     parser.add_argument("--output_dir", default=None, help="Directory for pipeline_manifest.json.")
     parser.add_argument("--start_stage", default=DEFAULT_STAGES[0], help="First stage for range execution.")
     parser.add_argument("--stop_stage", default=DEFAULT_STAGES[-1], help="Last stage for range execution.")
