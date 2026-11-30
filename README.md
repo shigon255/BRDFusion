@@ -185,7 +185,7 @@ The night scene covers frames 0..50 and is rendered without visible light emitte
 <a id="download-pretrained-checkpoints"></a>
 ### 🧩 Download Pretrained Checkpoints
 
-All checkpoints are trained on one camera and 51 frames, with every 10th frame held out for testing (`test_image_stride=10`). Download them from [Hugging Face](https://huggingface.co/Shigon/BRDFusion_checkpoints) and unzip them under `ckpt/`:
+All checkpoints are trained on one camera and 51 frames, with every 10th frame held out for testing (`test_image_stride=10`). Download the `brdfusion_ckpt_*.zip` files from [Hugging Face](https://huggingface.co/Shigon/BRDFusion_checkpoints) and unzip them at the repository root (each zip holds `ckpt/<dataset>/<scene>/checkpoint_final.pth`):
 
 ```text
 ckpt/
