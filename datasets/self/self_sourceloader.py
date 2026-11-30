@@ -1,3 +1,4 @@
+import json
 import logging
 import os
 from typing import Dict, List, Optional, Tuple
@@ -75,8 +76,20 @@ def _load_pose_file(path: str) -> Tuple[List[int], List[np.ndarray]]:
             cam_to_worlds.append(cam_to_world)
     if not frame_ids:
         raise ValueError(f"No pose data found in {path}")
+    with open(path, "r", encoding="utf-8") as f:
+        header = f.read(600)
+    if "Row idx = blender frame" not in header and len(cam_to_worlds) > 1 \
+            and np.allclose(cam_to_worlds[0], cam_to_worlds[1]):
+        logger.warning(
+            "%s looks like an old render_multi_final.py export (rows 0 and 1 identical): pose row k is one "
+            "frame behind image k. Re-export with blender_render/export_poses_fixed.py.", path)
     return frame_ids, cam_to_worlds
 
+
+
+def _self_world_from_scene(data_path, ref_pose):
+    """World origin = first reference-camera pose."""
+    return np.linalg.inv(ref_pose)
 
 class SelfCameraData(CameraData):
     def __init__(
@@ -114,6 +127,7 @@ class SelfCameraData(CameraData):
         load_only_calibrations: bool = False,
         load_images_only: bool = False,
         source_name: str = "primary",
+        load_dynamic_mask: bool = False,
     ):
         self.dataset_name = dataset_name
         self.cam_id = cam_id
@@ -167,6 +181,8 @@ class SelfCameraData(CameraData):
         self.load_only_calibrations = load_only_calibrations
         self.load_images_only = load_images_only
         self.source_name = source_name
+        self.load_dynamic_mask = load_dynamic_mask
+        self.instance_id_maps = None
         self.external_camera: Optional["SelfCameraData"] = None
         self.active_source = "primary"
 
@@ -270,6 +286,8 @@ class SelfCameraData(CameraData):
             if not self.load_gt_depth:
                 self.lidar_depth_maps = None
             self.image_error_maps = None
+            if self.load_dynamic_mask and not self.load_images_only:
+                self.load_self_dynamic_masks()
 
         self.to(self.device)
         self.downscale_factor = 1.0
@@ -489,11 +507,36 @@ class SelfCameraData(CameraData):
 
         intrinsics = [_intrinsics for _ in self._cam_to_worlds]
         distortions = [_distortions for _ in self._cam_to_worlds]
-
         self.intrinsics = torch.from_numpy(np.stack(intrinsics, axis=0)).float()
         self.distortions = torch.from_numpy(np.stack(distortions, axis=0)).float()
         self.cam_to_worlds = torch.from_numpy(np.stack(self._cam_to_worlds, axis=0)).float()
     
+    def load_self_dynamic_masks(self):
+        """Dynamic-scene renders: dynamic_masks/{all,vehicle}/*.png and per-pixel instance ids
+        (instance_ids/*.npy, value = instance index + 1, 0 = static) written by render_city_dyn.py."""
+        h, w = self.load_size
+        dyn, veh, hum, ids = [], [], [], []
+        has_human = os.path.isdir(os.path.join(self.data_path, "dynamic_masks", "human"))
+        for frame_id in self.frame_ids:
+            stem = f"{frame_id:03d}_{self.cam_id}"
+            masks = []
+            for sub in ("all", "vehicle") + (("human",) if has_human else ()):
+                m = imageio.imread(os.path.join(self.data_path, "dynamic_masks", sub, f"{stem}.png"))
+                if m.ndim == 3:
+                    m = m[..., 0]
+                masks.append(cv2.resize(m, (w, h), interpolation=cv2.INTER_LINEAR) > 0)
+            dyn.append(masks[0])
+            veh.append(masks[1])
+            hum.append(masks[2] if has_human else np.zeros_like(masks[0]))
+            id_path = os.path.join(self.data_path, "instance_ids", f"{stem}.npy")
+            if os.path.exists(id_path):
+                ids.append(cv2.resize(np.load(id_path), (w, h), interpolation=cv2.INTER_NEAREST))
+        self.dynamic_masks = torch.from_numpy(np.stack(dyn, axis=0)).float()
+        self.vehicle_masks = torch.from_numpy(np.stack(veh, axis=0)).float()
+        self.human_masks = torch.from_numpy(np.stack(hum, axis=0)).float()
+        if len(ids) == len(self.frame_ids):
+            self.instance_id_maps = torch.from_numpy(np.stack(ids, axis=0).astype(np.int64))
+
     def load_gt_depths(self):
         gt_depths = []
 
@@ -687,6 +730,20 @@ class SelfPixelSource(ScenePixelSource):
         self.camera_data = {}
         self.load_data()
 
+    def get_aabb(self) -> Tensor:
+        """The base class assumes a z-up world (Waymo). The self world is the first camera's OpenCV frame
+        (x right, y down, z forward), so extend the camera trajectory +-40 m in x and z, 20 m up (-y) and
+        5 m down (+y)."""
+        traj = self.front_camera_trajectory
+        aabb_min = traj.min(dim=0)[0].clone()
+        aabb_max = traj.max(dim=0)[0].clone()
+        aabb_min[0] -= 40; aabb_max[0] += 40
+        aabb_min[2] -= 40; aabb_max[2] += 40
+        aabb_min[1] -= 20; aabb_max[1] += 5
+        aabb = torch.tensor([*aabb_min, *aabb_max])
+        logger.info(f"[Pixel] Auto AABB from camera (self axes): {aabb}")
+        return aabb
+
     def load_cameras(self):
         self._timesteps = torch.arange(self.start_timestep, self.end_timestep)
         self.register_normalized_timestamps()
@@ -749,7 +806,8 @@ class SelfPixelSource(ScenePixelSource):
         ref_pose_path = _resolve_camera_named_file(self.data_path, ref_cam_name, "_poses.txt")
         ref_frame_ids, ref_poses = _load_pose_file(ref_pose_path)
         ref_pose = ref_poses[0]
-        world_from_scene = np.linalg.inv(ref_pose)
+        world_from_scene = _self_world_from_scene(self.data_path, ref_pose)
+        self.world_from_scene = world_from_scene
         logger.info("Using first pose from %s as world origin", ref_cam_name)
 
         for idx, cam_id in enumerate(self.camera_list):
@@ -790,8 +848,14 @@ class SelfPixelSource(ScenePixelSource):
                 load_only_calibrations=self.data_cfg.get("load_only_calibrations", False),
                 load_images_only=self.data_cfg.get("load_images_only", False),
                 source_name="primary",
+                load_dynamic_mask=self.data_cfg.get("load_dynamic_mask", False),
             )
             camera.load_time(self.normalized_time)
+            # optional multiplier on the loaded metallic prior (data.pixel_source.prior_scale.metallic, default 1):
+            # keeps the prior's spatial structure, rescales its level
+            metallic_scale = (self.data_cfg.get("prior_scale", None) or {}).get("metallic", 1.0)
+            if metallic_scale != 1.0 and getattr(camera, "metallics", None) is not None:
+                camera.metallics = camera.metallics * metallic_scale
             unique_img_idx = torch.arange(len(camera), device=self.device) * len(self.camera_list) + idx
             camera.set_unique_ids(
                 unique_cam_idx=idx,
@@ -855,10 +919,177 @@ class SelfPixelSource(ScenePixelSource):
             )
 
     def load_objects(self) -> None:
+        """Instance boxes from <data_path>/instances (Waymo format, Blender world frame, written by
+        blender_render/city_dyn/render_city_dyn.py --mode meta). Frame k matches image / pose row k.
+        Scenes without that folder (the static synthetic paths) get zero instances."""
         num_frames = len(self._timesteps)
-        self.instances_pose = torch.zeros((num_frames, 0, 4, 4), device=self.device)
-        self.instances_size = torch.zeros((0, 3), device=self.device)
-        self.instances_true_id = torch.zeros((0,), device=self.device)
-        self.instances_model_types = torch.zeros((0,), device=self.device)
-        self.per_frame_instance_mask = torch.zeros((num_frames, 0), device=self.device)
         self.smpl_human_all = {}
+        info_path = os.path.join(self.data_path, "instances", "instances_info.json")
+        if not os.path.exists(info_path):
+            self.instances_pose = torch.zeros((num_frames, 0, 4, 4), device=self.device)
+            self.instances_size = torch.zeros((0, 3), device=self.device)
+            self.instances_true_id = torch.zeros((0,), device=self.device)
+            self.instances_model_types = torch.zeros((0,), device=self.device)
+            self.per_frame_instance_mask = torch.zeros((num_frames, 0), device=self.device)
+            return
+        from datasets.waymo.waymo_sourceloader import OBJECT_CLASS_NODE_MAPPING
+
+        with open(info_path, "r") as f:
+            instances_info = json.load(f)
+        with open(os.path.join(self.data_path, "instances", "frame_instances.json"), "r") as f:
+            frame_instances = json.load(f)
+        num_instances = len(instances_info)
+        num_full_frames = len(frame_instances)
+        instances_pose = np.zeros((num_full_frames, num_instances, 4, 4))
+        instances_size = np.zeros((num_full_frames, num_instances, 3))
+        instances_true_id = np.arange(num_instances)
+        instances_model_types = np.ones(num_instances) * -1
+        for k, v in instances_info.items():
+            instances_model_types[int(k)] = OBJECT_CLASS_NODE_MAPPING[v["class_name"]]
+            ann = v["frame_annotations"]
+            for frame_idx, obj_to_world, box_size in zip(ann["frame_idx"], ann["obj_to_world"], ann["box_size"]):
+                # same world as the cameras: first reference-camera pose is the origin
+                instances_pose[frame_idx, int(k)] = self.world_from_scene @ np.array(obj_to_world).reshape(4, 4)
+                instances_size[frame_idx, int(k)] = np.array(box_size)
+        per_frame_instance_mask = np.zeros((num_full_frames, num_instances))
+        for frame_idx, valid_instances in frame_instances.items():
+            per_frame_instance_mask[int(frame_idx), valid_instances] = 1
+
+        sl = slice(self.start_timestep, self.end_timestep)
+        instances_pose = torch.from_numpy(instances_pose[sl]).float()
+        instances_size = torch.from_numpy(instances_size[sl]).float()
+        instances_true_id = torch.from_numpy(instances_true_id).long()
+        instances_model_types = torch.from_numpy(instances_model_types).long()
+        per_frame_instance_mask = torch.from_numpy(per_frame_instance_mask[sl]).bool()
+        keep = per_frame_instance_mask.sum(dim=0) > 0
+        self.instances_pose = instances_pose[:, keep]
+        self.instances_size = instances_size[:, keep].sum(0) / per_frame_instance_mask[:, keep].sum(0).unsqueeze(-1)
+        self.per_frame_instance_mask = per_frame_instance_mask[:, keep]
+        self.instances_true_id = instances_true_id[keep]
+        self.instances_model_types = instances_model_types[keep]
+
+        # SMPL fits of the synthetic pedestrians (blender_render/city_dyn/tools/fit_smpl.py), Blender world
+        smpl_path = os.path.join(self.data_path, "instances", "smpl_fit.pkl")
+        if self.data_cfg.get("load_smpl", False) and os.path.exists(smpl_path):
+            import pickle
+            from pytorch3d.transforms import matrix_to_quaternion
+
+            fits = pickle.load(open(smpl_path, "rb"))
+            num_frames = len(self._timesteps)
+            R_ws = torch.from_numpy(self.world_from_scene[:3, :3]).float()
+            for key, f in fits.items():
+                iid = int(key)
+                d = {
+                    "smpl_quats": torch.zeros((num_frames, 24, 4), dtype=torch.float32),
+                    "smpl_trans": torch.zeros((num_frames, 3), dtype=torch.float32),
+                    "smpl_betas": torch.zeros((num_frames, 10), dtype=torch.float32),
+                    "frame_valid": torch.zeros((num_frames,), dtype=torch.bool),
+                }
+                d["smpl_quats"][:, :, 0] = 1.0
+                o2w_all = instances_info[str(iid)]["frame_annotations"]
+                for t, fi in enumerate(f["frame_idx"]):
+                    if not (self.start_timestep <= fi < self.end_timestep) or fi not in o2w_all["frame_idx"]:
+                        continue
+                    j = fi - self.start_timestep
+                    world_orient = R_ws @ torch.from_numpy(f["global_orient"][t]).float()
+                    body_pose = torch.from_numpy(f["body_pose"][t]).float()
+                    d["smpl_quats"][j] = matrix_to_quaternion(torch.cat([world_orient[None], body_pose], dim=0))
+                    o2w = self.world_from_scene @ np.array(o2w_all["obj_to_world"][o2w_all["frame_idx"].index(fi)])
+                    d["smpl_trans"][j] = torch.from_numpy(o2w[:3, 3]).float()      # box center, as for Waymo
+                    d["smpl_betas"][j] = torch.from_numpy(np.asarray(f["betas"])).float()
+                    d["frame_valid"][j] = True
+                self.smpl_human_all[iid] = d
+            logger.info("Loaded SMPL fits for %d pedestrians", len(self.smpl_human_all))
+
+
+from datasets.waymo.waymo_sourceloader import WaymoLiDARSource  # noqa: E402
+
+SELF_CAM_NAMES = ("Camera_Center", "Cam_Left", "Cam_Right")
+
+
+class SelfLiDARSource(WaymoLiDARSource):
+    """GT "LiDAR" of the dynamic synthetic scenes (blender_render/city_dyn/export_gt_lidar.py, see <pkg>/_gt_lidar/FORMAT.md):
+    <data_path>/lidar/{t:03d}.bin, float32 N x 14 in the Waymo column layout (origin = camera centre, point, flow in m/s,
+    flow_class, ground, intensity 0, elongation 0, laser_id = camera id 0/1/2), already in the Blender world
+    (lidar_pose = identity). Brought into the self world exactly as the cameras: world_from_scene = inverse of the first
+    pose of the reference camera (ref_cam_name, default Camera_Center = the pixel source's camera_list[0]).
+    Range cut (truncated_min/max_range) is on the depth along the originating camera's axis (the analogue of Waymo's
+    ego-forward x); only_use_top_lidar keeps camera 0 only; lidar_cams=[...] keeps those cameras; point_stride=k keeps
+    every k-th point (the export is already every 4th pixel in u and v)."""
+
+    def load_calibrations(self):
+        ref = self.data_cfg.get("ref_cam_name", "Camera_Center")
+        _, ref_poses = _load_pose_file(os.path.join(self.data_path, f"{ref}_poses.txt"))
+        self.world_from_scene = _self_world_from_scene(self.data_path, ref_poses[0])
+        lidar_to_worlds = []
+        for t in range(self.start_timestep, self.end_timestep):
+            p = os.path.join(self.data_path, "lidar_pose", f"{t:03d}.txt")
+            lidar_pose = np.loadtxt(p) if os.path.exists(p) else np.eye(4)
+            lidar_to_worlds.append(self.world_from_scene @ lidar_pose)
+        self.lidar_to_worlds = torch.from_numpy(np.stack(lidar_to_worlds, axis=0)).float()
+        # per camera and frame: optical axis in the export frame, for the range cut
+        self.cam_axes = {}
+        for c, name in enumerate(SELF_CAM_NAMES):
+            path = os.path.join(self.data_path, f"{name}_poses.txt")
+            if os.path.exists(path):
+                fids, poses = _load_pose_file(path)
+                by_frame = dict(zip(fids, poses))
+                self.cam_axes[c] = torch.from_numpy(np.stack(
+                    [by_frame[t][:3, 2] for t in range(self.start_timestep, self.end_timestep)], axis=0)).float()
+
+    def load_lidar(self):
+        origins, directions, ranges, laser_ids = [], [], [], []
+        flows, flow_classes, grounds, timesteps = [], [], [], []
+        keep_cams = self.data_cfg.get("lidar_cams", None)
+        stride = int(self.data_cfg.get("point_stride", 1))
+        n_orig = n_kept = 0
+        for t in range(len(self.lidar_filepaths)):
+            info = np.memmap(self.lidar_filepaths[t], dtype=np.float32, mode="r").reshape(-1, 14)
+            n_orig += len(info)
+            info = np.asarray(info[::stride])
+            if self.data_cfg.only_use_top_lidar:
+                info = info[info[:, 13] == 0]
+            if keep_cams is not None:
+                info = info[np.isin(info[:, 13], list(keep_cams))]
+            o = torch.from_numpy(info[:, :3]).float()
+            p = torch.from_numpy(info[:, 3:6]).float()
+            ids = torch.from_numpy(info[:, 13]).float()
+            # depth along the originating camera's axis (export frame), for the Waymo-style range cut
+            fwd = torch.zeros_like(o)
+            for c, axes in self.cam_axes.items():
+                fwd[ids == c] = axes[t]
+            depth = ((p - o) * fwd).sum(-1)
+            valid = torch.ones_like(depth).bool()
+            if self.data_cfg.truncated_max_range is not None:
+                valid &= depth < self.data_cfg.truncated_max_range
+            if self.data_cfg.truncated_min_range is not None:
+                valid &= depth > self.data_cfg.truncated_min_range
+            L = self.lidar_to_worlds[t]
+            o = (L[:3, :3] @ o[valid].T + L[:3, 3:4]).T
+            p = (L[:3, :3] @ p[valid].T + L[:3, 3:4]).T
+            d = p - o
+            r = torch.norm(d, dim=-1, keepdim=True)
+            origins.append(o)
+            directions.append(d / r)
+            ranges.append(r)
+            laser_ids.append(ids[valid])
+            flows.append((L[:3, :3] @ torch.from_numpy(info[:, 6:9]).float()[valid].T).T)
+            flow_classes.append(torch.from_numpy(info[:, 9]).long()[valid])
+            grounds.append(torch.from_numpy(info[:, 10]).long()[valid])
+            timesteps.append(torch.full((len(r),), t, dtype=torch.float32))
+            n_kept += len(r)
+        logger.info(f"[SelfLiDAR] {n_kept} points ({n_kept / max(n_orig, 1) * 100:.1f}% of {n_orig}), stride {stride}, "
+                    f"cams {keep_cams if keep_cams is not None else 'all'}, range ({self.data_cfg.truncated_min_range}, "
+                    f"{self.data_cfg.truncated_max_range}) m along the camera axis")
+        self.origins = torch.cat(origins, dim=0)
+        self.directions = torch.cat(directions, dim=0)
+        self.ranges = torch.cat(ranges, dim=0)
+        self.laser_ids = torch.cat(laser_ids, dim=0)
+        self.visible_masks = torch.zeros_like(self.ranges).squeeze().bool()
+        self.colors = torch.ones_like(self.directions)
+        # flows are velocities (m/s) at 10 fps, as in Waymo
+        self.flows = torch.cat(flows, dim=0) / 10.0
+        self.flow_classes = torch.cat(flow_classes, dim=0)
+        self.grounds = torch.cat(grounds, dim=0).bool()
+        self._timesteps = torch.cat(timesteps, dim=0)
+        self.register_normalized_timestamps()

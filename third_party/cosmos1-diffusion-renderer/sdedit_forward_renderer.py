@@ -806,41 +806,47 @@ def main():
     ) if args.env_map else None
     log.info(f"Data loading took {time.time() - t_load:.1f}s")
 
-    # Initialize renderer
-    log.info("\n" + "="*80)
-    log.info("Initializing renderer...")
-    log.info("="*80)
-    t_init = time.time()
-    renderer = SDEditForwardRenderer(args)
-    log.info(f"Model initialization took {time.time() - t_init:.1f}s")
+    # SDEDIT_BYPASS_VAE=1 skips the model (no VAE, no denoising) and writes the resized input as is,
+    # so the surrounding pre/post-processing can be measured on its own.
+    if os.environ.get("SDEDIT_BYPASS_VAE") == "1":
+        log.info("SDEDIT_BYPASS_VAE=1: skipping VAE and denoising, writing the resized input.")
+        refined_video = input_rgb.float()
+    else:
+        # Initialize renderer
+        log.info("\n" + "="*80)
+        log.info("Initializing renderer...")
+        log.info("="*80)
+        t_init = time.time()
+        renderer = SDEditForwardRenderer(args)
+        log.info(f"Model initialization took {time.time() - t_init:.1f}s")
 
-    # Run SDEdit
-    log.info("\n" + "="*80)
-    log.info("Running SDEdit refinement...")
-    log.info("="*80)
+        # Run SDEdit
+        log.info("\n" + "="*80)
+        log.info("Running SDEdit refinement...")
+        log.info("="*80)
 
-    t_sdedit = time.time()
-    refined_latent = renderer.generate_sdedit(
-        input_rgb=input_rgb,
-        gbuffer_dict=gbuffer_dict,
-        env_map_dict=env_map_dict,
-    )
-    log.info(f"generate_sdedit took {time.time() - t_sdedit:.1f}s")
+        t_sdedit = time.time()
+        refined_latent = renderer.generate_sdedit(
+            input_rgb=input_rgb,
+            gbuffer_dict=gbuffer_dict,
+            env_map_dict=env_map_dict,
+        )
+        log.info(f"generate_sdedit took {time.time() - t_sdedit:.1f}s")
 
-    # Decode to pixel space
-    log.info("\n" + "="*80)
-    log.info("Decoding to pixel space...")
-    log.info("="*80)
+        # Decode to pixel space
+        log.info("\n" + "="*80)
+        log.info("Decoding to pixel space...")
+        log.info("="*80)
 
-    t_decode = time.time()
-    if args.offload_tokenizer:
-        renderer.pipeline._load_tokenizer()
-    with torch.no_grad():
-        refined_video = renderer.model.decode(refined_latent)
-    log.info(f"Decode took {time.time() - t_decode:.1f}s")
-    torch.cuda.empty_cache()
-    if args.offload_tokenizer:
-        renderer.pipeline._offload_tokenizer()
+        t_decode = time.time()
+        if args.offload_tokenizer:
+            renderer.pipeline._load_tokenizer()
+        with torch.no_grad():
+            refined_video = renderer.model.decode(refined_latent)
+        log.info(f"Decode took {time.time() - t_decode:.1f}s")
+        torch.cuda.empty_cache()
+        if args.offload_tokenizer:
+            renderer.pipeline._offload_tokenizer()
 
     # Convert to numpy and save (match forward renderer format)
     log.info(f"Saving output to {args.output_video}...")

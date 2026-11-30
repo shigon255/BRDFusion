@@ -197,7 +197,7 @@ def layout_waymo(
     # crop the image according to the lagrest filled area
     min_y, max_y = np.where(filled_mask)[0].min(), np.where(filled_mask)[0].max()
     min_x, max_x = np.where(filled_mask)[1].min(), np.where(filled_mask)[1].max()
-    tiled_img = tiled_img[min_y:max_y, min_x:max_x]
+    tiled_img = tiled_img[min_y:max_y + 1, min_x:max_x + 1]  # max is inclusive (was an off-by-one: 959x639 frames, then imageio stretched them back to 960x640)
     return tiled_img
 
 def layout_self(

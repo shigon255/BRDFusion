@@ -50,17 +50,15 @@ BRDFusion combines physics-based inverse rendering with generative modeling for 
   - [⚙️ Installation](#installation)
   - [📦 Download Data](#download-data)
   - [🧩 Download Pretrained Checkpoints](#download-pretrained-checkpoints)
-  - [🖼️ Render from a Checkpoint](#render-from-a-checkpoint)
-  - [✨ Gen. Render](#gen-render)
-  - [📊 Metric Computation](#metric-computation)
+  - [📊 Evaluate a Checkpoint](#evaluate-a-checkpoint)
   - [🎬 Applications](#applications)
 - [🏋️ Training](#training)
-- [🛣️ Additional Waymo Scenes Processing](#additional-waymo-scenes-processing)
+- [🛣️ Waymo Scenes Processing](#waymo-scenes-processing)
 
 <a id="quick-start"></a>
 ## 🚀 Quick Start
 
-Use the provided preprocessed datasets and pretrained checkpoints for direct inference and evaluation. Training is covered in [Training](#training), and optional Waymo preprocessing is covered in [Additional Waymo Scenes Processing](#additional-waymo-scenes-processing).
+Use the synthetic dataset and the pretrained checkpoints for direct evaluation. Training is covered in [Training](#training), and Waymo preprocessing in [Waymo Scenes Processing](#waymo-scenes-processing).
 
 <a id="prerequisites"></a>
 ### 🔦 Prerequisites
@@ -68,9 +66,9 @@ Use the provided preprocessed datasets and pretrained checkpoints for direct inf
 The codebase has been tested on:
 
 - **OS**: Ubuntu 22.04
-- **GPU**: NVIDIA RTX A6000
+- **GPU**: NVIDIA RTX 4090 (training, PBR rendering, Generative Refinement) and RTX A6000 (Gen. Render)
 - **C compiler**: `gcc` and `g++` version 11. We assume that the system provides the aliases `gcc-11` and `g++-11`.
-- **Memory note**: An RTX 4090 can also run some stages when memory usage allows, but the Gen. Render stage can exceed the 24 GB memory limit.
+- **Memory note**: Gen. Render can exceed the 24 GB of an RTX 4090; use a 48 GB GPU for it. Build the CUDA extensions (3DGRUT, gsplat, nvdiffrast) for every GPU architecture you run on, e.g. with `TORCH_CUDA_ARCH_LIST`.
 
 <a id="installation"></a>
 ### ⚙️ Installation
@@ -111,7 +109,7 @@ CC=gcc-11 CXX=g++-11 pip install -e .
 
 cd ../../
 CC=gcc-11 CXX=g++-11 pip install --no-build-isolation -r requirements.txt
-CC=gcc-11 CXX=g++-11 python -m pip install --no-build-isolation git+https://github.com/nerfstudio-project/gsplat.git@v1.3.0
+CC=gcc-11 CXX=g++-11 python -m pip install --no-build-isolation git+https://github.com/nerfstudio-project/gsplat.git@v1.3.0  # the released checkpoints were trained with gsplat 1.3.0
 CC=gcc-11 CXX=g++-11 pip install --no-build-isolation git+https://github.com/facebookresearch/pytorch3d.git
 CC=gcc-11 CXX=g++-11 pip install --no-build-isolation git+https://github.com/NVlabs/nvdiffrast
 cd third_party/smplx
@@ -161,246 +159,110 @@ Prepare SMPL assets:
 <a id="download-data"></a>
 ### 📦 Download Data
 
-We provide preprocessed evaluation data for selected Waymo Open Dataset scenes and all synthetic dataset scenes.
+**Synthetic dataset.** The synthetic dataset contains six dynamic city scenes (`synthetic_s1` to `synthetic_s6`) rendered with Blender Cycles: moving vehicles, walking pedestrians, buildings, and traffic lights. Each scene provides 100 front-camera frames with ground-truth RGB, albedo, roughness, metallic, normal, and depth, under five lighting conditions: the training light, three daylight relighting targets, and one night scene with local lights. The synthetic 3D assets come from [BlenderKit](https://www.blenderkit.com/), and the HDRIs come from [PolyHaven](https://polyhaven.com/hdris) and [ambientCG](https://ambientcg.com/).
 
-The synthetic dataset capture the urban scene in Blender using 3 cameras. We render 6 paths in the scene. Each path includes 100 ground-truth RGB, material, and relighting RGB frames. For each path we render a shifted version (`path*-3-calib_*`) of it used for the reported NVS, inverse rendering, and NVS-relight metrics. Note that we use 1 camera and the first 51 frames for evaluation. The synthetic 3D assets come from [BlenderKit](https://www.blenderkit.com/), and the HDRIs come from [PolyHaven](https://polyhaven.com/hdris).
-
-Download the preprocessed datasets from [huggingface](https://huggingface.co/datasets/Shigon/BRDFusion_data), unzip them under the repository root, and keep this top-level layout. Note that training, rendering, and computation for each scene only require the data for that specific scene. Since the full dataset is quite large, you can download only the subset of scenes you want to try.
+Download `synthetic_s<k>.zip` (k = 1..6) from [Hugging Face](https://huggingface.co/datasets/Shigon/BRDFusion_data) and unzip it under `data/synthetic/`. Each scene only needs its own zip.
 
 ```text
-data/
-  self/
-    path{1..6}_fixed_tree_gamma_full/
-    path{1..6}-3-calib_fixed_tree_gamma_full/
-  waymo/processed/training/{003,019,114,172,703}/
+data/synthetic/synthetic_s<k>/
+  qwantani_moon_noon_puresky_4k/                  # training light: a complete scene directory
+  kloofendal_48d_partly_cloudy_puresky_4k_az090/  # relighting targets
+  kloofendal_28d_misty_puresky_4k_az180/
+  syferfontein_1d_clear_puresky_4k_az270/
+  NightSkyHDRI001_8K_HDR_lights_sl030_cars_noemit/ # night scene with local lights (frames 0..50)
 ```
 
-<details>
-<summary>Detailed dataset layout</summary>
-Frame files use the `<frame>_<camera>` naming convention, for example `000_0.png` for synthetic images and `000_0.jpg` for Waymo images and DiffusionRenderer priors.
+The training-light directory holds everything the loader needs: `images/`, camera poses and intrinsics, `instances/` (rigid tracks and SMPL fits), `dynamic_masks/`, `sky_masks/` (SegFormer), `gt_sky_mask/`, the GT G-buffers (`albedo/`, `roughness/`, `metallic/`, `normal/`, `depth/`), the LiDAR simulated from the rendered depth (`lidar/`, `lidar_meta/`, `lidar_pose/`, `objects/`, `timestamps.txt`), the environment map, and the DiffusionRenderer priors of frames 0..50 (`diffusion_renderer_<attr>_1cam_51steps_multiseed5/`). The relighting directories hold only the light-dependent files: `images/`, poses, intrinsics, the environment map, `lighting.json` (HDRI rotation), and `local_lights.json` (the night lights). Evaluation reads only their `images/`. To make every light directory a complete scene directory (e.g. to train under another light), link the shared folders:
 
-Synthetic original paths contain RGB frames, camera calibration, ground-truth intrinsics, DiffusionRenderer priors, and DiffusionLight lighting priors:
-
-```text
-data/self/path1_fixed_tree_gamma_full/qwantani_moon_noon_puresky_4k/
-  Camera_Center_poses.txt
-  Cam_Left_poses.txt
-  Cam_Right_poses.txt
-  images/
-  intrinsics/
-  sky_masks/
-  gt_sky_mask/
-  depth/
-  normal/
-  albedo/
-  roughness/
-  metallic/
-  diffusion_renderer_depth/
-  diffusion_renderer_normal/
-  diffusion_renderer_albedo/
-  diffusion_renderer_roughness/
-  diffusion_renderer_metallic/
-  dlenvmap/
-  qwantani_moon_noon_puresky_4k.exr
+```bash
+bash scripts/data/link_synthetic_shared.sh data/synthetic
 ```
 
-Synthetic relighting scenes provide target RGB frames and the target environment map:
+The night scene covers frames 0..50 and is rendered without visible light emitters; its street-lamp and headlight parameters are in `local_lights.json`.
 
-```text
-data/self/path1_fixed_tree_gamma_full/qwantani_moon_noon_puresky_4k_rot90/
-  Camera_Center_poses.txt
-  Cam_Left_poses.txt
-  Cam_Right_poses.txt
-  images/
-  intrinsics/
-  qwantani_moon_noon_puresky_4k_rot90.exr
-  qwantani_moon_noon_puresky_4k_rot90.hdr
-```
-
-Shifted-path synthetic scenes are used for the reported shifted-path metrics:
-
-```text
-data/self/path1-3-calib_fixed_tree_gamma_full/qwantani_moon_noon_puresky_4k/
-  Camera_Center_poses.txt
-  Cam_Left_poses.txt
-  Cam_Right_poses.txt
-  images/
-  intrinsics/
-  gt_sky_mask/
-  depth/
-  normal/
-  albedo/
-  roughness/
-  metallic/
-  colmap_1cam/
-  qwantani_moon_noon_puresky_4k.exr
-```
-
-Waymo scenes contain preprocessed data plus the priors needed by BRDFusion training:
-
-```text
-data/waymo/processed/training/003/
-  images/
-  lidar/
-  ego_pose/
-  extrinsics/
-  intrinsics/
-  sky_masks/
-  dynamic_masks/
-  instances/
-  diffusion_renderer_depth/
-  diffusion_renderer_normal/
-  diffusion_renderer_albedo/
-  diffusion_renderer_roughness/
-  diffusion_renderer_metallic/
-  dlenvmap/
-```
-
-</details>
-
-For additional Waymo scenes, see [Additional Waymo Scenes Processing](#additional-waymo-scenes-processing).
+**Waymo Open Dataset.** We do not redistribute Waymo data. Download and preprocess the scenes yourself with [Waymo Scenes Processing](#waymo-scenes-processing). The released checkpoints use scenes `003`, `019`, `114`, `172`, `703` (frames 0..50) and `049` (frames 100..150).
 
 <a id="download-pretrained-checkpoints"></a>
 ### 🧩 Download Pretrained Checkpoints
 
-We provide 1-camera checkpoints trained on frames `0..50` with `test_image_stride=10`. Download the checkpoints from [huggingface](https://huggingface.co/Shigon/BRDFusion_checkpoints) and unzip them under `ckpt/`:
+All checkpoints are trained on one camera and 51 frames, with every 10th frame held out for testing (`test_image_stride=10`). Download them from [Hugging Face](https://huggingface.co/Shigon/BRDFusion_checkpoints) and unzip them under `ckpt/`:
 
 ```text
 ckpt/
-  self/path{1..6}_fixed_tree_gamma_full/qwantani_moon_noon_puresky_4k/checkpoint_final.pth
+  synthetic/synthetic_s{1..6}/checkpoint_final.pth
   waymo/{003,019,114,172,703}/checkpoint_final.pth
+  waymo/049_f100/checkpoint_final.pth
 ```
 
-Stage the downloaded checkpoints into the run-folder layout used by the rendering tools:
+Stage the downloaded checkpoints into the run-folder layout of `tools/run_pipeline.py` (`work_dirs/<run>/stage3_finetune/`):
 
 ```bash
 bash scripts/stage_ckpt.sh
 ```
 
-The staging script places checkpoints under the corresponding `work_dirs/` run directories for `tools/run_pipeline.py` and `scripts/applications/render.sh`.
+Scenes whose checkpoint or data is missing are skipped. The run folders are `work_dirs/synthetic_s<k>_1cam/` and `work_dirs/waymo_1cam_<id>/` (`waymo_1cam_49_f100/` for 049).
 
+<a id="evaluate-a-checkpoint"></a>
+### 📊 Evaluate a Checkpoint
 
-<a id="render-from-a-checkpoint"></a>
-### 🖼️ Render from a Checkpoint
+The `evaluate` stage reproduces the released results of a trained (or staged) checkpoint in four steps:
 
-After staging checkpoints, PBR-render through `tools/run_pipeline.py`. The common targets are:
+1. **PBR render** of the test views under the reconstructed light and, for the synthetic scenes, under the three daytime relighting targets and the night scene. The night render adds the street lights and car lights of `local_lights.json`.
+2. **Raster G-buffers** of every frame (16-bit), the condition of Gen. Render.
+3. **Gen. Render**: SDEdit with the DiffusionRenderer forward model, starting from the PBR video, with the VAE residual and seed 1000. Clips longer than 57 frames use sliding windows with stride 7. The start noise is sigma 0.32 for synthetic novel views, 25.9 for synthetic daytime relighting, 2.33 for synthetic night relighting and Waymo novel views, and 6.75 for Waymo relighting (`evaluate.extra_relights` in the Waymo preset).
+4. **Metrics** on non-sky pixels of the test frames (10, 20, 30, 40, 50 of the training window): PSNR, SSIM, and LPIPS for novel views and relighting, plus albedo si-PSNR, roughness and metallic RMSE, and normal angular error on the synthetic scenes.
 
-| Dataset | Typical target | Command selector |
-| --- | --- | --- |
-| Waymo | reconstructed lighting | `--dataset waymo --scene_idx <id> --render_target recon` |
-| Synthetic | recon, relight, shifted recon, shifted relight | `--dataset self --path_id <id> --render_target all` |
-
-Waymo example:
-
-```bash
-python tools/run_pipeline.py \
-  --dataset waymo \
-  --cams 1 \
-  --scene_idx 3 \
-  --stage render \
-  --render_target recon
-```
-
-Synthetic dataset example:
+Synthetic scenes:
 
 ```bash
-python tools/run_pipeline.py \
-  --dataset self \
-  --cams 1 \
-  --path_id 1 \
-  --stage render \
-  --render_target all \
-  --relight_scene_idx qwantani_moon_noon_puresky_4k_rot90
+python tools/run_pipeline.py --dataset synthetic --cams 1 --scene_name synthetic_s1 --stage evaluate
 ```
-
-<details>
-<summary>Render target details</summary>
-
-- `recon`: original path under reconstructed lighting.
-- `relight`: original path under a target environment map.
-- `shifted_recon`: shifted synthetic path under reconstructed lighting.
-- `shifted_relight`: shifted synthetic path under target lighting.
-
-Waymo relighting requires `--relight_envmap_path` because Waymo does not include ground-truth relight scenes. Synthetic relighting defaults to `<scene_idx>_rot90` unless you pass `--relight_scene_idx`.
-
-</details>
-
-<a id="gen-render"></a>
-### ✨ Gen. Render
-
-Gen. Render runs DiffusionRenderer forward refinement on videos produced by the render stage. Use the same dataset, scene/path, camera setting, frame range, and render targets as the render command.
 
 Waymo:
 
 ```bash
-python tools/run_pipeline.py \
-  --dataset waymo \
-  --cams 1 \
-  --scene_idx 3 \
-  --stage gen_render \
-  --render_target recon
+python tools/run_pipeline.py --dataset waymo --cams 1 --scene_idx 3 --stage evaluate
+python tools/run_pipeline.py --dataset waymo --cams 1 --scene_idx 49 --start_timestep 100 --num_frames 51 \
+  --project waymo_1cam_49_f100 --stage evaluate
 ```
 
-Synthetic dataset:
-
-```bash
-python tools/run_pipeline.py \
-  --dataset self \
-  --cams 1 \
-  --path_id 1 \
-  --stage gen_render \
-  --render_target all
-```
-
-Gen. Render outputs are written next to the rendered videos for the selected target.
-
-<a id="metric-computation"></a>
-### 📊 Metric Computation
-
-Metric computation assumes Gen. Render has completed for the selected targets. Waymo computes NVS image metrics. Synthetic dataset scenes compute NVS, relighting, and intrinsic metrics on both original and shifted paths.
-
-Waymo:
-
-```bash
-python tools/run_pipeline.py \
-  --dataset waymo \
-  --cams 1 \
-  --scene_idx 3 \
-  --stage compute_metrics \
-  --render_target recon
-```
-
-Synthetic dataset:
-
-```bash
-python tools/run_pipeline.py \
-  --dataset self \
-  --cams 1 \
-  --path_id 1 \
-  --stage compute_metrics \
-  --render_target all
-```
-
-Render outputs are written under `render/<target>/`, and metric JSONs are written under matching `metrics/<target>/` folders.
-
-<a id="evaluate-precomputed-videos"></a>
-#### Evaluate Precomputed Videos
-
-For direct comparison with BRDFusion and baselines such as UrbanIR, InvRGB+L, and Gen3C+DR, download the precomputed videos from [huggingface](https://huggingface.co/datasets/Shigon/BRDFusion_videos) and unzip them under `videos/`:
+Outputs go to `work_dirs/<run>/eval/`:
 
 ```text
-videos/
-  brdfusion/{self,waymo}/...
-  gen3c_dr/{self,waymo}/...
-  invrgbl/{self,waymo}/...
-  urbanir/{self,waymo}/...
+pbr/<run>/{nvs,relight_<light>,albedo,normal,roughness,metallic}/{t:03d}_0.png   # PBR render, inverse rendering
+ours/<run>/{nvs,relight_<light>,albedo,normal,roughness,metallic}/{t:03d}_0.png  # after Gen. Render
+gbuffer/<run>/drcond_<attr>/                                                   # Gen. Render condition
+scores/{pbr,ours}_<run>.{json,txt}                                             # metrics
 ```
 
-Compute metrics on the downloaded videos with:
+The PBR and raster renders fit a 24 GB GPU. Gen. Render runs the 7B DiffusionRenderer forward model with offloading, so a 48 GB GPU is recommended. Run the two parts on different machines by setting `STEPS` (`render`, `gen_render`, `metrics`) for `scripts/eval/eval_1cam.sh`, which the `evaluate` stage calls. The metric scripts can also be run on their own:
 
 ```bash
-conda run -n brdfusion --no-capture-output \
-  python -u tools/metrics/compute_precomputed_video_metrics.py --root ./videos/
+python tools/metrics/eval_synthetic.py --gt data/synthetic/synthetic_s1/qwantani_moon_noon_puresky_4k --pred <pred dir> \
+  --relight kloofendal_48d_partly_cloudy_puresky_4k_az090=data/synthetic/synthetic_s1/kloofendal_48d_partly_cloudy_puresky_4k_az090
+python tools/metrics/eval_waymo_nvs.py --scene_dir data/waymo/processed/training/003 --pred <pred dir> --frames 10,20,30,40,50
+```
+
+<a id="evaluate-precomputed-results"></a>
+#### Evaluate Precomputed Results
+
+The frames scored in our tables, for BRDFusion and the baselines, are on [Hugging Face](https://huggingface.co/datasets/Shigon/BRDFusion_videos). Download them to `results/`:
+
+```text
+results/
+  synthetic/synthetic_s<k>/<Method>/<task>/{t:03d}_0.png   # task: nvs, relight_<light>, albedo, normal, roughness, metallic
+  waymo/waymo_<id>/<Method>/nvs/{t:03d}_0.png
+```
+
+Each `<Method>` directory follows the prediction layout above, so the metric scripts score it directly:
+
+```bash
+python tools/metrics/eval_synthetic.py --gt data/synthetic/synthetic_s1/qwantani_moon_noon_puresky_4k --pred results/synthetic/synthetic_s1/<Method> \
+  --relight kloofendal_48d_partly_cloudy_puresky_4k_az090=data/synthetic/synthetic_s1/kloofendal_48d_partly_cloudy_puresky_4k_az090 \
+  --relight kloofendal_28d_misty_puresky_4k_az180=data/synthetic/synthetic_s1/kloofendal_28d_misty_puresky_4k_az180 \
+  --relight syferfontein_1d_clear_puresky_4k_az270=data/synthetic/synthetic_s1/syferfontein_1d_clear_puresky_4k_az270
+python tools/metrics/eval_waymo_nvs.py --scene_dir data/waymo/processed/training/003 --pred results/waymo/waymo_003/<Method> \
+  --frames 10,20,30,40,50
 ```
 
 <a id="applications"></a>
@@ -612,137 +474,81 @@ Application renders are written under the render folder associated with the chec
 <a id="training"></a>
 ## 🏋️ Training
 
-Training can be run on the provided synthetic dataset or on prepared Waymo scenes. The same driver handles training, rendering, Gen. Render, and metric computation.
+`tools/run_pipeline.py` drives training and evaluation. The presets `configs/pipeline/synthetic_1cam.yaml` and `configs/pipeline/waymo_1cam_repro.yaml` hold the settings of the released checkpoints. Training runs five steps:
 
-Use `tools/run_pipeline.py` as the main entrypoint. By default, it runs the full staged pipeline; `--stage` lets you run one part of the workflow.
-
-The released checkpoints use frames `0..50` with `test_image_stride=10`, and the examples below follow the same setting.
-
-The pipeline has four user-facing stages:
-
-| Stage | What it runs |
+| Step | What it does |
 | --- | --- |
-| `train` | staged reconstruction and light/material optimization |
-| `render` | PBR rendering with reconstructed or target lighting |
-| `gen_render` | DiffusionRenderer forward refinement of rendered videos |
-| `compute_metrics` | image, intrinsic, and relighting metrics when GT exists |
+| `train_stage1a` | Volume Rendering Stage on the initial DiffusionRenderer priors (30k iterations) |
+| `gen_refine_intrinsics` | Generative Refinement: render the material maps of Stage 1a, refine albedo / roughness / metallic with the DiffusionRenderer inverse model (SDEdit from sigma 17, VAE residual, seed 1000) |
+| `train_stage1b` | Volume Rendering Stage again, from scratch, on the refined material priors (30k iterations) |
+| `train_stage2_light` | Physically-Based Inverse Rendering Stage: environment map only, geometry and materials frozen (5k iterations) |
+| `train_stage3_finetune` | Joint Refinement Stage (20k iterations) |
 
-Train on the provided synthetic dataset:
-
-```bash
-python tools/run_pipeline.py \
-  --dataset self \
-  --cams 1 \
-  --path_id 1 \
-  --start_timestep 0 \
-  --end_timestep 50 \
-  --test_image_stride 10
-```
-
-Train on a prepared Waymo scene:
+Train a synthetic scene:
 
 ```bash
-python tools/run_pipeline.py \
-  --dataset waymo \
-  --cams 1 \
-  --scene_idx 3 \
-  --start_timestep 0 \
-  --end_timestep 50 \
-  --test_image_stride 10
+python tools/run_pipeline.py --dataset synthetic --cams 1 --scene_name synthetic_s1 --stage train
 ```
 
-Use `--cams 3` for the 3-camera setting. Add `--dry_run` to print the selected commands and write `pipeline_manifest.json` without launching heavy jobs.
-
-Run a single stage when moving expensive work between machines:
+Train a prepared Waymo scene (frames 0..50 by default):
 
 ```bash
-python tools/run_pipeline.py \
-  --dataset self \
-  --cams 1 \
-  --path_id 1 \
-  --start_timestep 0 \
-  --end_timestep 50 \
-  --test_image_stride 10 \
-  --stage gen_render
+python tools/run_pipeline.py --dataset waymo --cams 1 --scene_idx 3 --stage train
+python tools/run_pipeline.py --dataset waymo --cams 1 --scene_idx 49 --start_timestep 100 --num_frames 51 \
+  --project waymo_1cam_49_f100 --stage train
 ```
 
-When executing, stages whose completion outputs already exist are skipped by default. For example, if `stage1a/checkpoint_final.pth` exists, `--stage train` continues from Gen. Refine. Add `--rerun_existing` to force recomputation.
+Without `--stage`, the pipeline runs `train` and then `evaluate`. Add `--dry_run` to print the commands and write `pipeline_manifest.json` without running them. Steps whose outputs already exist are skipped, e.g. if `stage1a/checkpoint_final.pth` exists, `--stage train` continues from Generative Refinement. Add `--rerun_existing` to recompute them. A single step can be run with `--stage <step>`, e.g. to move it to another machine.
 
-<a id="additional-waymo-scenes-processing"></a>
-## 🛣️ Additional Waymo Scenes Processing
+Training a scene takes about 5 hours on one RTX 4090. Generative Refinement runs the 7B inverse model with offloading and also fits a 24 GB GPU.
 
-Processing additional Waymo scenes is optional. Use this section when you want to train or evaluate BRDFusion on scenes beyond the provided preprocessed Waymo data.
-
-<details>
-<summary>Process an additional Waymo scene</summary>
+<a id="waymo-scenes-processing"></a>
+## 🛣️ Waymo Scenes Processing
 
 <a id="data-layout"></a>
 ### 🗂️ Data Layout
 
-Place each Waymo scene under `data/waymo/processed/training/` using a three-digit scene id:
+Each Waymo scene lives under `data/waymo/processed/training/` with a three-digit scene id:
 
 ```text
-data/waymo/processed/training/
-  003/
-    images/
-    lidar/
-    ego_pose/
-    extrinsics/
-    intrinsics/
-    sky_masks/
-    dynamic_masks/
+data/waymo/processed/training/003/
+  images/            # {t:03d}_{cam}.jpg
+  lidar/
+  ego_pose/
+  extrinsics/
+  intrinsics/
+  sky_masks/         # SegFormer
+  dynamic_masks/
+  instances/
+  diffusion_renderer_{normal,depth,albedo,roughness,metallic}_1cam_51steps_multiseed5/
 ```
 
-Prepare new Waymo scenes with instructions in [docs/Waymo.md](docs/Waymo.md). The commands below accept either padded or unpadded ids; for example, `SCENE=3` resolves to scene `003`.
+### 1. Download and preprocess
 
-<a id="prepare-priors"></a>
-### 💡 Prepare Priors
-
-Before training a new Waymo scene, generate DiffusionRenderer G-buffer priors and DiffusionLight HDR lighting priors.
-
-Set `CAM_IDS` to the cameras you want to process and `NUM_TIMESTEPS` to the number of frames. Use `CAM_IDS="0 1 2"` for all three cameras.
-
-Generate DiffusionRenderer priors:
+Follow [docs/Waymo.md](docs/Waymo.md) to download the raw scenes from the Waymo Open Dataset and preprocess them (images, LiDAR, calibration, poses, dynamic masks, and object tracks). For the released scenes:
 
 ```bash
-DATA_ROOT=data/waymo/processed/training \
-SCENE=3 \
-CAM_IDS="0" \
-NUM_TIMESTEPS=51 \
-scripts/priors/run_dr_waymo.sh
+GSUTIL=/path/to/gsutil python datasets/waymo/waymo_download.py --target_dir ./data/waymo/raw --scene_ids 3 19 49 114 172 703
+RAW_ROOT=data/waymo/raw TARGET_ROOT=data/waymo/processed SCENES="3 19 49 114 172 703" bash scripts/data/prepare_waymo.sh
 ```
 
-Install the DiffusionLight environment once before generating HDR priors. Log in to Hugging Face before running the prior-generation wrappers.
+### 2. Sky masks
 
 ```bash
-cd third_party/DiffusionLight-Turbo
-conda env create -f environment.yml
-conda activate diffusionlight
-pip install -r requirements.txt
-cd ../../
+DATA_ROOT=data/waymo/processed/training SEGFORMER_PATH=/path/to/SegFormer SCENES="3 19 49 114 172 703" \
+  bash scripts/data/extract_waymo_masks.sh
 ```
 
-Generate DiffusionLight predictions, then merge them into one HDR environment-map prior per frame:
+### 3. DiffusionRenderer priors
+
+The released models use the DiffusionRenderer inverse model on the 51 training frames of the front camera, as one 57-frame clip, averaged over 5 seeds (1000 to 1004):
 
 ```bash
-DATA_ROOT=data/waymo/processed/training \
-SCENE=3 \
-INTERVAL=2 \
-CAM_IDS="0" \
-NUM_TIMESTEPS=51 \
-scripts/priors/run_dl_waymo.sh
-
-DATA_ROOT=data/waymo/processed/training \
-SCENE=3 \
-INTERVAL=2 \
-CAM_IDS="0" \
-NUM_TIMESTEPS=51 \
-scripts/priors/merge_dl_waymo.sh
+SCENE_DIR=data/waymo/processed/training/003 scripts/priors/run_dr_1cam.sh
+SCENE_DIR=data/waymo/processed/training/049 START_FRAME=100 scripts/priors/run_dr_1cam.sh
 ```
 
-Merged light priors are written to `dlenvmap/*_envmap_median.exr` inside the scene folder.
-
-</details>
+The same command regenerates the priors of the synthetic scenes (`SCENE_DIR=data/synthetic/synthetic_s<k>/qwantani_moon_noon_puresky_4k`). Check a prepared scene with `DATASET=waymo DATA_ROOT=data/waymo/processed/training SCENE=3 CHECK_PRIORS=1 bash scripts/data/check_dataset_layout.sh`.
 
 <a id="acknowledgements"></a>
 ## 🙏 Acknowledgements

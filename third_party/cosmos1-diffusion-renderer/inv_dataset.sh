@@ -56,7 +56,34 @@ set -e
 starting_frames=($(sliding_window_starts $num_timestep $chunk_size $overlap_n_frames))
 
 # postfix="_overlap${overlap_n_frames}"
-postfix=""
+# Honor a POSTFIX env var so priors can be written to suffixed folders
+# (e.g. diffusion_renderer_depth_f0_50) without overwriting existing data.
+postfix="${POSTFIX:-}"
+
+# Honor a START_FRAME env var so an arbitrary absolute frame range (e.g. 100-150)
+# can be processed. Internally frames are always windowed as 0..num_timestep-1;
+# input images are read from the absolute frame id (frame_id + START_FRAME), and
+# output files are renamed from relative back to absolute frame ids once each
+# directory's per-frame averaging is complete (see rename_relative_to_absolute).
+START_FRAME="${START_FRAME:-0}"
+
+rename_relative_to_absolute() {
+    local dir="$1"
+    shift
+    if (( START_FRAME == 0 )); then
+        return
+    fi
+    local camera frame_id src abs_frame_id
+    for camera in "$@"; do
+        for frame_id in $(seq -f "%03g" 0 $((num_timestep-1))); do
+            src="${dir}/${frame_id}_${camera}.jpg"
+            if [[ -f "${src}" ]]; then
+                abs_frame_id=$(printf "%03d" $((10#$frame_id + START_FRAME)))
+                mv "${src}" "${dir}/${abs_frame_id}_${camera}.jpg"
+            fi
+        done
+    done
+}
 
 save_normal_dir=$dataset_prefix/diffusion_renderer_normal$postfix
 save_depth_dir=$dataset_prefix/diffusion_renderer_depth$postfix
@@ -105,7 +132,8 @@ for camera in "${main_cameras[@]}"; do
     
     mkdir -p ./tmp_${dataset_id}
     for frame_id in $(seq -f "%03g" 0 $((num_timestep-1))); do
-        cp "$dataset_prefix/images/${frame_id}_$camera.jpg" ./tmp_${dataset_id}/
+        abs_frame_id=$(printf "%03d" $((10#$frame_id + START_FRAME)))
+        cp "$dataset_prefix/images/${abs_frame_id}_$camera.jpg" "./tmp_${dataset_id}/${frame_id}_${camera}.jpg"
     done
 
     CUDA_HOME=$CONDA_PREFIX PYTHONPATH=$(pwd) python cosmos_predict1/diffusion/inference/inference_inverse_renderer.py \
@@ -174,6 +202,11 @@ if ((${#main_cameras[@]} > 0)); then
         python resize_image.py $save_roughness_dir 1920 1280 --pattern "*_${camera}.jpg"
         python resize_image.py $save_metallic_dir 1920 1280 --pattern "*_${camera}.jpg"
     done
+    rename_relative_to_absolute "$save_normal_dir" "${main_cameras[@]}"
+    rename_relative_to_absolute "$save_depth_dir" "${main_cameras[@]}"
+    rename_relative_to_absolute "$save_albedo_dir" "${main_cameras[@]}"
+    rename_relative_to_absolute "$save_roughness_dir" "${main_cameras[@]}"
+    rename_relative_to_absolute "$save_metallic_dir" "${main_cameras[@]}"
 fi
 
 
@@ -191,7 +224,8 @@ for camera in "${cameras[@]}"; do
     
     mkdir -p ./tmp_${dataset_id}
     for frame_id in $(seq -f "%03g" 0 $((num_timestep-1))); do
-        cp "$dataset_prefix/images/${frame_id}_$camera.jpg" ./tmp_${dataset_id}/
+        abs_frame_id=$(printf "%03d" $((10#$frame_id + START_FRAME)))
+        cp "$dataset_prefix/images/${abs_frame_id}_$camera.jpg" "./tmp_${dataset_id}/${frame_id}_${camera}.jpg"
     done
 
     CUDA_HOME=$CONDA_PREFIX PYTHONPATH=$(pwd) python cosmos_predict1/diffusion/inference/inference_inverse_renderer.py \
@@ -259,6 +293,12 @@ mv ./tmp_diffusion_renderer_depth_${dataset_id}/* $save_depth_dir
 mv ./tmp_diffusion_renderer_albedo_${dataset_id}/* $save_albedo_dir
 mv ./tmp_diffusion_renderer_roughness_${dataset_id}/* $save_roughness_dir
 mv ./tmp_diffusion_renderer_metallic_${dataset_id}/* $save_metallic_dir
+
+rename_relative_to_absolute "$save_normal_dir" "${side_cameras[@]}"
+rename_relative_to_absolute "$save_depth_dir" "${side_cameras[@]}"
+rename_relative_to_absolute "$save_albedo_dir" "${side_cameras[@]}"
+rename_relative_to_absolute "$save_roughness_dir" "${side_cameras[@]}"
+rename_relative_to_absolute "$save_metallic_dir" "${side_cameras[@]}"
 
 # Clean up temporary directories
 rm -r ./tmp_diffusion_renderer_normal_${dataset_id}

@@ -421,6 +421,61 @@ def resolve_inverse_passes(intrinsics: Sequence[str]) -> List[str]:
     return selected
 
 
+def anchor_source(pass_name: str, cam_id: int, split, inputs, args: argparse.Namespace):
+    """Per-camera SDEdit anchor: <anchor_image_root>/<intrinsic>/cam<id>/ image dir if present, else the split video."""
+    if args.anchor_image_root:
+        image_dir = Path(args.anchor_image_root) / INVERSE_PASS_NAME_MAP[pass_name] / f"cam{cam_id}"
+        if image_dir.is_dir():
+            return image_dir
+    return split[pass_name][cam_id] if pass_name in split else inputs[pass_name]
+
+
+def merge_inverse_lossless(
+    args: argparse.Namespace,
+    chunks_root: Path,
+    s_tag: str,
+    starts: Sequence[int],
+    frame_count: int,
+    selected_passes: Sequence[str],
+) -> None:
+    """Average overlapping chunk outputs in float from .npy and write final PNGs directly."""
+    import cv2
+    import numpy as np
+
+    final_images = Path(args.output_root) / f"refined_intrinsic_w{s_tag}" / "images"
+    for pass_name in selected_passes:
+        image_dir = final_images / INVERSE_PASS_NAME_MAP[pass_name]
+        if args.dry_run:
+            log(f"[dry_run] would write lossless PNGs to {image_dir}")
+            continue
+        image_dir.mkdir(parents=True, exist_ok=True)
+        for cam_id in CAM_IDS:
+            acc = None
+            cnt = np.zeros(frame_count, dtype=np.float64)
+            for start_frame in starts:
+                chunk_dir = chunks_root / f"sdedit_w{s_tag}_cam{cam_id}_seed{args.seed}_start{start_frame}"
+                matches = sorted(chunk_dir.glob(f"*.{pass_name}.npy"))
+                if not matches:
+                    raise FileNotFoundError(f"No *.{pass_name}.npy in {chunk_dir}")
+                frames = np.load(matches[0])
+                n = min(frames.shape[0], frame_count - start_frame)
+                if acc is None:
+                    acc = np.zeros((frame_count,) + frames.shape[1:], dtype=np.float64)
+                acc[start_frame : start_frame + n] += frames[:n]
+                cnt[start_frame : start_frame + n] += 1
+            if (cnt == 0).any():
+                raise RuntimeError(f"Frames without any chunk coverage for cam{cam_id} {pass_name}")
+            for t in range(frame_count):
+                frame = acc[t] / cnt[t]
+                if args.post_resize_width and args.post_resize_height:
+                    frame = cv2.resize(
+                        frame, (args.post_resize_width, args.post_resize_height), interpolation=cv2.INTER_AREA
+                    )
+                frame = np.clip(np.rint(frame), 0, 255).astype(np.uint8)
+                cv2.imwrite(str(image_dir / f"{t:03d}_{cam_id}.png"), cv2.cvtColor(frame, cv2.COLOR_RGB2BGR))
+        log(f"Wrote lossless {INVERSE_PASS_NAME_MAP[pass_name]} PNGs: {image_dir}")
+
+
 def run_inverse(args: argparse.Namespace) -> None:
     values, mode = resolve_sdedit_values(args)
     selected_passes = resolve_inverse_passes(args.intrinsics)
@@ -459,22 +514,25 @@ def run_inverse(args: argparse.Namespace) -> None:
         for cam_id in CAM_IDS:
             for start_frame in starts:
                 chunk_dir = chunks_root / f"sdedit_w{s_tag}_cam{cam_id}_seed{args.seed}_start{start_frame}"
-                for pass_name in selected_passes:
+                # Lossless mode refines all passes in one process to avoid reloading the model per pass.
+                pass_groups = [list(selected_passes)] if args.lossless else [[p] for p in selected_passes]
+                for pass_group in pass_groups:
+                    rgb_source = args.rgb_image_dirs[cam_id] if args.rgb_image_dirs else split["rgb"][cam_id]
                     cmd = [
                         sys.executable,
                         "sdedit_inverse_renderer.py",
                         "--input_rgb_video",
-                        str(split["rgb"][cam_id]),
+                        str(rgb_source),
                         "--basecolor_video",
-                        str(split["basecolor"][cam_id] if "basecolor" in split else inputs["basecolor"]),
+                        str(anchor_source("basecolor", cam_id, split, inputs, args)),
                         "--normal_video",
-                        str(split["normal"][cam_id] if "normal" in split else inputs["normal"]),
+                        str(anchor_source("normal", cam_id, split, inputs, args)),
                         "--depth_video",
-                        str(split["depth"][cam_id] if "depth" in split else inputs["depth"]),
+                        str(anchor_source("depth", cam_id, split, inputs, args)),
                         "--roughness_video",
-                        str(split["roughness"][cam_id] if "roughness" in split else inputs["roughness"]),
+                        str(anchor_source("roughness", cam_id, split, inputs, args)),
                         "--metallic_video",
-                        str(split["metallic"][cam_id] if "metallic" in split else inputs["metallic"]),
+                        str(anchor_source("metallic", cam_id, split, inputs, args)),
                         "--output_dir",
                         str(chunk_dir),
                         "--save_image",
@@ -510,7 +568,7 @@ def run_inverse(args: argparse.Namespace) -> None:
                         "--normalize_normal",
                         str(args.normalize_normal),
                         "--inference_passes",
-                        pass_name,
+                        *pass_group,
                         "--checkpoint_dir",
                         str(args.checkpoint_dir),
                     ]
@@ -524,7 +582,20 @@ def run_inverse(args: argparse.Namespace) -> None:
                         cmd.append("--offload_diffusion_transformer")
                     if args.offload_tokenizer:
                         cmd.append("--offload_tokenizer")
+                    if args.lossless:
+                        cmd.extend(["--save_npy", "True"])
                     run_cmd(cmd, dry_run=args.dry_run, cwd=Path.cwd())
+
+        if args.lossless:
+            merge_inverse_lossless(
+                args=args,
+                chunks_root=chunks_root,
+                s_tag=s_tag,
+                starts=starts,
+                frame_count=frame_count,
+                selected_passes=selected_passes,
+            )
+            continue
 
         # Merge+trim each pass per camera.
         cam_pass_trimmed: Dict[int, Dict[str, Path]] = {cam: {} for cam in CAM_IDS}
@@ -887,6 +958,25 @@ def build_parser() -> argparse.ArgumentParser:
     inv.add_argument("--metallic", type=str, default="metallic.mp4")
     inv.add_argument("--normalize_normal", action=argparse.BooleanOptionalAction, default=True)
     inv.add_argument("--save_chunk_images", action=argparse.BooleanOptionalAction, default=False)
+    inv.add_argument(
+        "--lossless",
+        action="store_true",
+        help="Merge chunks from lossless .npy outputs and write final per-frame PNGs (no video re-encodes)",
+    )
+    inv.add_argument(
+        "--rgb_image_dirs",
+        type=str,
+        nargs=3,
+        default=None,
+        metavar=("CAM0_DIR", "CAM1_DIR", "CAM2_DIR"),
+        help="Per-camera image directories used as the RGB condition instead of splitting --gt_rgb",
+    )
+    inv.add_argument(
+        "--anchor_image_root",
+        type=str,
+        default=None,
+        help="Optional root with <intrinsic>/cam<id>/ image dirs used as SDEdit anchors instead of the split videos",
+    )
     inv.add_argument(
         "--intrinsics",
         type=str,

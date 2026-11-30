@@ -22,9 +22,7 @@ except ModuleNotFoundError:
 
 DATASET_CONFIGS = {
     ("waymo", 1): "waymo/brdfusion_1cam",
-    ("waymo", 3): "waymo/brdfusion_3cams",
-    ("self", 1): "self/brdfusion_1cam",
-    ("self", 3): "self/brdfusion_3cams",
+    ("synthetic", 1): "self/synthetic_1cam",
 }
 
 
@@ -39,17 +37,23 @@ def _abs_path(repo_root: Path, value: str | os.PathLike[str]) -> Path:
     return (repo_root / path).resolve()
 
 
-def _default_data_root(dataset: str, path_id: str | None) -> str:
+def _default_data_root(dataset: str, path_id: str | None, scene_name: str | None = None) -> str:
     if dataset == "waymo":
         return "data/waymo/processed/training"
+    if dataset == "synthetic":
+        if scene_name is None:
+            raise ValueError("Synthetic-scene staging requires --scene_name, e.g. synthetic_s1.")
+        return f"data/synthetic/{scene_name}"
     if path_id is None:
         raise ValueError("Self staging requires --path_id unless --data_root is provided.")
     return f"data/self/path{path_id}_fixed_tree_gamma_full"
 
 
-def _default_project(dataset: str, cams: int, scene_idx: str, path_id: str | None) -> str:
+def _default_project(dataset: str, cams: int, scene_idx: str, path_id: str | None, scene_name: str | None = None) -> str:
     if dataset == "waymo":
         return f"waymo_{cams}cam_{scene_idx}"
+    if dataset == "synthetic":
+        return f"{scene_name}_{cams}cam"
     if path_id is None:
         return f"self_{cams}cam_{scene_idx}"
     return f"self_{cams}cam_path{path_id}_{scene_idx}"
@@ -75,6 +79,7 @@ def _config_opts(args: argparse.Namespace, data_root: Path, end_timestep: int) -
         f"data.start_timestep={args.start_timestep}",
         f"data.end_timestep={end_timestep}",
         f"data.pixel_source.test_image_stride={args.test_image_stride}",
+        f"trainer.render.pbr_clip_mode={args.pbr_clip_mode}",
     ]
 
 
@@ -130,13 +135,13 @@ def stage_checkpoint(args: argparse.Namespace) -> dict:
     if not source_ckpt.is_file():
         raise FileNotFoundError(f"checkpoint does not exist: {source_ckpt}")
 
-    data_root_arg = args.data_root or _default_data_root(args.dataset, args.path_id)
+    data_root_arg = args.data_root or _default_data_root(args.dataset, args.path_id, args.scene_name)
     data_root = _abs_path(repo_root, data_root_arg)
     scene_path = _scene_path(data_root, args.dataset, args.scene_idx)
     if not scene_path.exists():
         raise FileNotFoundError(f"dataset scene path does not exist: {scene_path}")
 
-    project = args.project or _default_project(args.dataset, args.cams, args.scene_idx, args.path_id)
+    project = args.project or _default_project(args.dataset, args.cams, args.scene_idx, args.path_id, args.scene_name)
     output_root = _abs_path(repo_root, args.output_root)
     stage_dir = output_root / project / "stage3_finetune"
     stage_dir.mkdir(parents=True, exist_ok=True)
@@ -168,10 +173,12 @@ def stage_checkpoint(args: argparse.Namespace) -> dict:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser("Stage an external checkpoint for BRDFusion rendering.")
     parser.add_argument("--checkpoint", required=True, help="Source checkpoint .pth file.")
-    parser.add_argument("--dataset", required=True, choices=["waymo", "self"], help="Dataset family.")
-    parser.add_argument("--cams", required=True, type=int, choices=[1, 3], help="Camera preset.")
+    parser.add_argument("--dataset", required=True, choices=["waymo", "synthetic"], help="Dataset family.")
+    parser.add_argument("--cams", required=True, type=int, choices=[1], help="Camera preset (one camera).")
     parser.add_argument("--scene_idx", required=True, help="Waymo scene id or self scene name.")
     parser.add_argument("--num_frames", required=True, type=int, help="Number of frames represented by the checkpoint config.")
+    parser.add_argument("--scene_name", default=None, help="Synthetic scene, e.g. synthetic_s1 (data under data/synthetic/<scene_name>/).")
+    parser.add_argument("--pbr_clip_mode", default="hard", choices=["hard", "soft"], help="PBR clip of the checkpoint (released checkpoints: hard).")
     parser.add_argument("--path_id", default=None, help="Self path id, e.g. 1 for data/self/path1_fixed_tree_gamma_full.")
     parser.add_argument("--data_root", default=None, help="Override dataset root. Defaults by dataset/path_id.")
     parser.add_argument("--output_root", default="work_dirs", help="Output root for the staged run folder.")

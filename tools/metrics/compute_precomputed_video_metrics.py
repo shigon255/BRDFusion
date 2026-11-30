@@ -70,7 +70,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--self-relight-scenes", nargs="+", default=DEFAULT_SELF_RELIGHT_SCENES)
     parser.add_argument("--config-file", default="configs/omnire.yaml")
     parser.add_argument("--waymo-dataset", default="waymo/brdfusion_1cam")
-    parser.add_argument("--self-dataset", default="self/brdfusion_1cam")
+    parser.add_argument("--self-dataset", default="self/synthetic_1cam")
     parser.add_argument("--waymo-data-root", default="data/waymo/processed/training")
     parser.add_argument("--self-root-template", default="data/self/path{path_id}_fixed_tree_gamma_full")
     parser.add_argument("--self-shifted-root-template", default="data/self/path{path_id}-3-calib_fixed_tree_gamma_full")

@@ -6,7 +6,8 @@ dataset_root="${DATASET_ROOT:-${BRDFUSION_ROOT}/data/waymo/processed/training}"
 sampled_items() {
     local num_timesteps=${1:-0}
     local interval=${2:-1}
-    shift 2
+    local start_frame=${3:-0}
+    shift 3
     local cameras=("$@")
 
     # guard interval
@@ -16,8 +17,9 @@ sampled_items() {
 
     sampled=()
     for ((t=0; t<num_timesteps; t+=interval)); do
+        local abs_t=$((t + start_frame))
         for c in "${cameras[@]}"; do
-            sampled+=("$(printf "%03d_%d" "$t" "$c")")
+            sampled+=("$(printf "%03d_%d" "$abs_t" "$c")")
         done
     done
 
@@ -61,7 +63,12 @@ seeds=(0 37 71)
 
 scene_idx=$(printf "%03d" $scene)
 
-sampled=$(sampled_items "$num_timesteps" "$interval" "${cameras[@]}")
+# START_FRAME lets an arbitrary absolute frame range (e.g. 100-150) be sampled;
+# num_timesteps stays a frame COUNT, and sampled timesteps become
+# start_frame, start_frame+interval, ... (absolute ids matching images/<id>_<cam>.jpg).
+START_FRAME="${START_FRAME:-0}"
+
+sampled=$(sampled_items "$num_timesteps" "$interval" "$START_FRAME" "${cameras[@]}")
 # print the number of sampled (timestep, camera) pairs
 num_sampled=$(( (num_timesteps + interval - 1) / interval * ${#cameras[@]} ))
 echo "Selected interval: $interval"
@@ -72,12 +79,18 @@ echo "Number of seeds: $num_seeds"
 echo "Total inpaintings to be performed: $((num_sampled * num_seeds))"
 echo "Estimated time: $(( (num_sampled * num_seeds * 30) / 60 )) minutes"
 
-test_image_dir=./inputs/$scene_idx
+test_image_dir="${DL_INPUT_ROOT:-./inputs/$scene_idx}"
 rm -rf $test_image_dir
 mkdir -p $test_image_dir
 
-output_image_dir=./outputs/$scene_idx
-rm -rf $output_image_dir
+# inpaint.py skips (image, ev, seed) combos whose raw/ output already exists, so a rerun
+# only regenerates what's missing/failed. Preserve output_image_dir by default across runs
+# (e.g. after a transient NFS I/O error mid-run) instead of wiping completed GPU generations;
+# set FORCE_CLEAN=1 to force a full from-scratch regeneration.
+output_image_dir="${DL_OUTPUT_ROOT:-./outputs/$scene_idx}"
+if [[ "${FORCE_CLEAN:-0}" == "1" ]]; then
+  rm -rf $output_image_dir
+fi
 mkdir -p $output_image_dir
 
 tmp="input_crop_tmp_${scene_idx}"

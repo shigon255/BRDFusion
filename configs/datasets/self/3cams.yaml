@@ -57,10 +57,22 @@ data:
       buffer_ratio: 0.5
       start_enhance_weight: 3
   lidar_source:
-    type: datasets.waymo.waymo_sourceloader.WaymoLiDARSource
+    type: datasets.self.self_sourceloader.SelfLiDARSource
     load_lidar: False
     only_use_top_lidar: False
     truncated_max_range: 80
     truncated_min_range: -2
     lidar_downsample_factor: 4
     lidar_percentile: 0.02
+
+# The Blender renders use the Standard view transform (piecewise sRGB), and the GT depth goes beyond the 80 m default cut-off.
+trainer:
+  render:
+    gamma_curve: srgb
+  losses:
+    depth:
+      upper_bound: 200
+
+# Synthetic poses are exact: no per-image pose optimization (tools/train.py refuses it unless --allow_campose_synthetic).
+model:
+  CamPose: null

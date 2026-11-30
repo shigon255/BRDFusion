@@ -1,37 +1,57 @@
-# BRDFusion Waymo 1-camera reproduction pipeline, synced with run_exp_full_waymo_1cam.sh.
+# BRDFusion Waymo 1-camera pipeline (released checkpoints).
+# 51 consecutive frames of one camera, every 10th frame held out for testing.
+# Stage 1a (volume rendering, initial DR priors) -> Gen Refine (sigma 17, VAE residual, seed 1000) ->
+# Stage 1b (volume rendering from scratch on the refined material priors) -> Stage 2 (PBR environment map,
+# geometry and materials frozen) -> Stage 3 (joint refinement).
 repo_root: .
 output_root: work_dirs
 config_file: configs/omnire.yaml
 # Static preset only. Dataset/path/scene/timestep values are derived by tools/run_pipeline.py CLI.
+
+# initial DiffusionRenderer priors: diffusion_renderer_<attr>{init_dr_postfix} in the scene directory
+# (5-seed average of the 51-frame inverse model, scripts/priors/run_dr_*.sh)
+init_dr_postfix: _1cam_51steps_multiseed5
+
+enable_wandb: false
 
 stage1a_iters: 30000
 stage1b_iters: 30000
 stage2_iters: 5000
 stage3_iters: 20000
 
-scaleinv_w: 0.1
-scaleinv_w_final: 0.01
+# the environment map is recovered by PBR alone (no DiffusionLight prior term)
+use_light_prior: false
+scaleinv_w: 0.0
+scaleinv_w_final: 0.0
 diffuse_light_white_w: 0.001
-stage3_stop_split_iters: 15000
-stage3_stop_reset_alpha_iters: 15000
+stage3_stop_reset_alpha_iters: 0
+stage3_stop_split_iters: 12500
 
+gen_refine_mode: lossless
+gen_refine_sigma: 17
+gen_refine_seed: 1000
 gen_refine_strengths: "0.3"
 gen_render_strengths: "0.5"
+
+train_extra_opts:
+  - trainer.render.pbr_clip_mode=hard
+  - data.pixel_source.load_shadow_mask=false
+  - trainer.losses.env_scaleinv.w=0.0
+  - trainer.losses.env_scaleinv.w_final=0.0
 
 stage3_extra_opts:
   - trainer.tracer.use_ray_error_cache=true
   - trainer.tracer.ray_error_bootstrap_full_render=true
   - trainer.tracer.ray_error_bootstrap_save=true
-  - trainer.losses.pbr_rgb.w=0.12
-  - trainer.losses.mono_depth.w=0.05
-  - trainer.losses.env_scaleinv.w=0.01
+  - trainer.losses.pbr_rgb.w=0.15
+  - trainer.losses.mono_depth.w=0.0
   - trainer.losses.depth_tv.w=0.0
   - trainer.losses.depth_normal.w=0.0
-  - trainer.losses.normal.w=0.1
-  - trainer.losses.normal_cos.w=0.1
-  - trainer.losses.albedo.w=0.4
-  - trainer.losses.roughness.w=0.1
-  - trainer.losses.metallic.w=0.1
+  - trainer.losses.normal.w=0.2
+  - trainer.losses.normal_cos.w=0.2
+  - trainer.losses.albedo.w=0.65
+  - trainer.losses.roughness.w=0.2
+  - trainer.losses.metallic.w=0.15
   - trainer.losses.diffuse_light_white.w=0.001
   - model.Background.reg.sharp_shape_reg.w=0.1
   - model.RigidNodes.reg.sharp_shape_reg.w=0.1
@@ -49,18 +69,16 @@ stage3_extra_opts:
 
 diffusion_renderer_root: third_party/cosmos1-diffusion-renderer
 
-render_targets:
-  recon:
-    enabled: true
-  relight:
-    enabled: false
-  shifted_recon:
-    enabled: false
-  shifted_relight:
-    enabled: false
+# released-results protocol: PBR render at 4096 rays per pixel, Gen. Render from sigma 2.33 (novel views) and
+# sigma 6.75 (relighting with extra_relights)
+evaluate:
+  eval_num_sample_rays: 4096
+  sigma_nvs: 2.33
+  sigma_relight: 6.75
+  seed: 1000
+  # relighting with an environment map (qualitative, no GT on Waymo): name -> envmap path, or name -> {path, sigma}
+  extra_relights: {}
 
 stages:
   - train
-  - render
-  - gen_render
-  - compute_metrics
+  - evaluate

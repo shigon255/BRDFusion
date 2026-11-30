@@ -119,6 +119,10 @@ class VanillaGaussians(nn.Module):
         distances = torch.from_numpy(distances)
         # find the average of the three nearest neighbors for each point and use that as the scale
         avg_dist = distances.mean(dim=-1, keepdim=True).to(self.device)
+        n0 = (avg_dist < 1e-6).sum().item()  # coincident init points (e.g. a static ego repeats its lidar) give log(0) and a NaN sharp_shape_reg
+        if n0 > 0:
+            logger.warning(f"{self.class_prefix} create_from_pcd: {n0} / {len(avg_dist)} points with 3-NN distance < 1e-6, clamped")
+            avg_dist = avg_dist.clamp_min(1e-6)
         if self.ball_gaussians:
             self._scales = Parameter(torch.log(avg_dist.repeat(1, 1)))
         else:
@@ -144,6 +148,9 @@ class VanillaGaussians(nn.Module):
         self._albedos = Parameter(torch.ones(self.num_points, 3, device=self.device))
         self._roughnesses = Parameter(torch.ones(self.num_points, 1, device=self.device))
         self._metallics = Parameter(torch.ones(self.num_points, 1, device=self.device))
+        if self.ctrl_cfg.get("metallic_init", None) is not None:  # optional activated init value (default: raw 1 -> 0.731)
+            m0 = float(min(max(self.ctrl_cfg.metallic_init, 1e-4), 1 - 1e-4))
+            self._metallics.data.fill_(torch.logit(torch.tensor(m0)).item())
         
         
     @property
@@ -283,9 +290,10 @@ class VanillaGaussians(nn.Module):
         return self.get_gaussian_param_groups()
 
     
-    def freeze_geometry(self, optimizer: torch.optim.Optimizer = None) -> None:
+    def freeze_geometry(self, optimizer: torch.optim.Optimizer = None, keep: List[str] = ()) -> None:
+        # keep: geometry keys left trainable (e.g. ["opacity"]); split/cull stay off via freeze_geometry_flag
         self.freeze_geometry_flag = True
-        self.freeze_params(self.geometry_keys, optimizer=optimizer)
+        self.freeze_params([k for k in self.geometry_keys if k not in keep], optimizer=optimizer)
     
     def freeze_material(self, optimizer: torch.optim.Optimizer = None) -> None:
         self.freeze_material_flag = True
@@ -319,7 +327,7 @@ class VanillaGaussians(nn.Module):
                                                 #         # state[k].zero_()
                             except Exception as e:
                                 print(f"Error while freezing {name} parameters: {e}")
-                                import pdb; pdb.set_trace()
+                                raise RuntimeError("models/gaussians/vanilla.py:326: stopped (was a live pdb; a detached job would hang silently)")
                         elif isinstance(param, list):
                             for p in param:
                                 if isinstance(p, Parameter):
@@ -339,7 +347,7 @@ class VanillaGaussians(nn.Module):
                                                     #         state[k].zero_()
                         else:
                             print(f"Unrecognised parameter type {type(param)} for {param_key} in {name}")
-                            import pdb; pdb.set_trace()
+                            raise RuntimeError("models/gaussians/vanilla.py:346: stopped (was a live pdb; a detached job would hang silently)")
                         print(f"Frozen {name} parameters (requires_grad={param.requires_grad if isinstance(param, Parameter) else 'N/A'})")
         print(f"Total frozen parameters: {frozen_count}")
     
@@ -382,6 +390,19 @@ class VanillaGaussians(nn.Module):
                     avg_grad_norm = self.xys_grad_norm / self.vis_counts
                     print(f"Class {self.class_prefix} avg grad norm stats: min {avg_grad_norm.min().item():.6f}, max {avg_grad_norm.max().item():.6f}, mean {avg_grad_norm.mean().item():.6f}")
                     high_grads = (avg_grad_norm > self.ctrl_cfg.densify_grad_thresh).squeeze()
+                    # optional Gaussian budget (default None = unchanged): when the candidates would exceed
+                    # max_num_gaussians, keep only the highest-gradient ones that still fit.
+                    max_num_gaussians = self.ctrl_cfg.get("max_num_gaussians", None)
+                    if max_num_gaussians is not None:
+                        n_fit = max(int((max_num_gaussians - self.num_points) // self.ctrl_cfg.n_split_samples), 0)
+                        n_cand = int(high_grads.sum().item())
+                        if n_cand > n_fit:
+                            keep = torch.zeros_like(high_grads)
+                            if n_fit > 0:
+                                scores = avg_grad_norm.squeeze().masked_fill(~high_grads, -1.0)
+                                keep[torch.topk(scores, n_fit).indices] = True
+                            print(f"Class {self.class_prefix} budget {max_num_gaussians}: {n_cand} candidates -> {n_fit} kept")
+                            high_grads = keep
                     
                     # print(f"Class {self.class_prefix} avg grad norm stats: min {avg_grad_norm.min().item():.6f}, max {avg_grad_norm.max().item():.6f}, mean {avg_grad_norm.mean().item():.6f}")
                     
@@ -466,7 +487,9 @@ class VanillaGaussians(nn.Module):
 
                 # cull NOTE: Offset all the opacity reset logic by refine_every so that we don't
                     # save checkpoints right when the opacity is reset (saves every 2k)
-                if self.step % reset_interval > max(self.num_train_images, self.ctrl_cfg.refine_interval):
+                stop_cull_at = self.ctrl_cfg.get("stop_cull_at", None)
+                if self.step % reset_interval > max(self.num_train_images, self.ctrl_cfg.refine_interval) \
+                    and (stop_cull_at is None or self.step < stop_cull_at):
                     deleted_mask = self.cull_gaussians()
                     param_groups = self.get_gaussian_param_groups()
                     remove_from_optim(optimizer, deleted_mask, param_groups)
@@ -670,11 +693,11 @@ class VanillaGaussians(nn.Module):
         for k, v in gs_dict.items():
             if torch.isnan(v).any():
                 print(f"NaN detected in gaussian {k} at step {self.step}")
-                import pdb; pdb.set_trace()
+                raise RuntimeError("models/gaussians/vanilla.py:692: stopped (was a live pdb; a detached job would hang silently)")
                 # raise ValueError(f"NaN detected in gaussian {k} at step {self.step}")
             if torch.isinf(v).any():
                 print(f"Inf detected in gaussian {k} at step {self.step}")
-                import pdb; pdb.set_trace()
+                raise RuntimeError("models/gaussians/vanilla.py:696: stopped (was a live pdb; a detached job would hang silently)")
                 # raise ValueError(f"Inf detected in gaussian {k} at step {self.step}")
                 
         return gs_dict

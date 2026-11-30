@@ -13,7 +13,7 @@ export PYTHONPATH="${PYTHONPATH:-${REPO_ROOT}}"
 
 CONFIG="${CONFIG:-configs/omnire.yaml}"
 PROJECT="${PROJECT:-brdfusion}"
-DATASET="${DATASET:-self/brdfusion_1cam}"
+DATASET="${DATASET:-self/synthetic_1cam}"
 
 cmd=(
   python tools/train.py

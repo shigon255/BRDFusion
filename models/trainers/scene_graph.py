@@ -1,4 +1,6 @@
 from typing import Dict
+import copy
+import json
 import math
 import re
 import torch
@@ -27,6 +29,17 @@ from utils.timing import OpTimer
 
 logger = logging.getLogger()
 
+def linear_to_srgb(x: torch.Tensor) -> torch.Tensor:
+    """Piecewise sRGB encoding (IEC 61966-2-1), as used by Blender's Standard view transform."""
+    x = torch.clamp(x, min=0.0)
+    return torch.where(x <= 0.0031308, 12.92 * x, 1.055 * torch.pow(x.clamp_min(0.0031308), 1.0 / 2.4) - 0.055)
+
+
+def srgb_to_linear(x: torch.Tensor) -> torch.Tensor:
+    x = torch.clamp(x, min=0.0)
+    return torch.where(x <= 0.04045, x / 12.92, torch.pow((x.clamp_min(0.04045) + 0.055) / 1.055, 2.4))
+
+
 class MultiTrainer(BasicTrainer):
     def __init__(
         self,
@@ -47,9 +60,15 @@ class MultiTrainer(BasicTrainer):
             self.gamma_activation = lambda x: torch.clamp(x, min=0.0, max=1.0)
         
         gamma = self.render_cfg.get('gamma', 2.2)
+        # 'power': x^(1/gamma); 'srgb': the piecewise sRGB curve that Blender's Standard view transform
+        # (and the DR priors) use. The two differ by up to 7/255 in dark regions.
+        self.gamma_curve = self.render_cfg.get('gamma_curve', 'power')
         if gamma_act_name is None:
             self.gamma_correction = None
             self.inv_gamma_correction = None
+        elif self.gamma_curve == 'srgb':
+            self.gamma_correction = lambda x: linear_to_srgb(self.gamma_activation(x))
+            self.inv_gamma_correction = lambda x: srgb_to_linear(torch.clamp(x, min=0.0))
         else:
             self.gamma_correction = lambda x: torch.pow(self.gamma_activation(x), 1.0 / gamma)
             self.inv_gamma_correction = lambda x: torch.pow(torch.clamp(x, min=0.0), gamma)
@@ -98,6 +117,9 @@ class MultiTrainer(BasicTrainer):
             self.gaussian_classes["DeformableNodes"] = GSModelType.DeformableNodes
            
         for class_name, model_cfg in self.model_config.items():
+            if model_cfg is None:
+                # disabled via config, e.g. `CamPose: null`
+                continue
             # update model config for gaussian classes
             if class_name in self.gaussian_classes:
                 model_cfg = self.model_config.pop(class_name)
@@ -185,7 +207,11 @@ class MultiTrainer(BasicTrainer):
         if env_scaleinv_loss_cfg is not None:
             from models.losses import compute_scale_and_shift, compute_shift
             def scaleinv_loss(envmap, prior_envmap):
-                
+                """Despite the name, NOT scale-invariant: plain log-domain MSE between Sky.base (log radiance) and log(DL prior).
+
+                Per-pixel mean over the full equirect, no solid-angle weight. env_scaleinv.hemisphere = lower | upper is an
+                optional mask, applied at the call site. The name is kept for config compatibility.
+                """
                 # scale-shift invariant
                 # scale, shift = compute_scale_and_shift(envmap.detach(), prior_envmap)
                 # aligned_envmap = envmap * scale + shift
@@ -978,12 +1004,13 @@ class MultiTrainer(BasicTrainer):
         
         return visibilities, sampling_dirs, pdfs, ind_lights, diffuse_mask
 
-    def _load_point_lights(self):
+    def _load_point_lights(self, frame_idx=None):
         point_lights_cfg = self.tracer_cfg.get("point_lights", None) if self.tracer_cfg is not None else None
         all_point_lights = []
         if point_lights_cfg is not None and len(point_lights_cfg) > 0:
             all_point_lights.extend(list(point_lights_cfg))
         all_point_lights.extend(self._load_point_lights_from_file())
+        all_point_lights.extend(self._load_point_lights_from_json(frame_idx))
         if len(all_point_lights) == 0:
             return None, None, None, None, None, None
 
@@ -1085,6 +1112,75 @@ class MultiTrainer(BasicTrainer):
             point_light_spot_outer_cos,
             point_light_spot_enabled,
         )
+
+    def _point_lights_reanchor_transform(self):
+        """4x4 absolute(Blender world) -> dataset world transform, or None (shared by file and json lights)."""
+        if not bool(self.tracer_cfg.get("point_lights_file_reanchor", False)):
+            return None
+        transform_cfg = self.tracer_cfg.get("point_lights_file_reanchor_transform", None)
+        if transform_cfg is not None:
+            return torch.as_tensor(transform_cfg, dtype=torch.float32, device=self.device).reshape(4, 4)
+        pose_path = self.tracer_cfg.get("point_lights_file_reanchor_pose_path", None)
+        if pose_path is None or str(pose_path).strip() == "":
+            raise ValueError("point_lights_file_reanchor=true needs a transform or a pose path.")
+        from datasets.self.self_sourceloader import _load_pose_file
+        _, ref_poses = _load_pose_file(str(pose_path))
+        return torch.linalg.inv(torch.from_numpy(ref_poses[0]).to(device=self.device, dtype=torch.float32))
+
+    def _load_point_lights_from_json(self, frame_idx=None):
+        """Blender local_lights.json (render_city_dyn.py): static streetlights + per-frame car lights.
+        Blender light power P [W] -> radiant intensity P/(4 pi) per colour channel (verified in Blender 5.1:
+        point and spot give the same on-axis irradiance P/(4 pi r^2)); spot cone = spot_size_deg (full angle),
+        Blender blend b -> inner cos = outer cos + b (1 - outer cos), same smoothstep as pbr_point_lights."""
+        if self.tracer_cfg is None:
+            return []
+        path = self.tracer_cfg.get("point_lights_json", None)
+        if path is None or str(path).strip() == "":
+            return []
+        cache = getattr(self, "_point_lights_json_cache", None)
+        if cache is None or cache[0] != str(path):
+            with open(str(path), "r", encoding="utf-8") as f:
+                cache = (str(path), json.load(f), self._point_lights_reanchor_transform())
+            self._point_lights_json_cache = cache
+        _, data, T = cache
+        include = str(self.tracer_cfg.get("point_lights_json_include", "street,car")).split(",")
+        scale = float(self.tracer_cfg.get("point_lights_json_energy_scale", 1.0))
+        default_blend = float(self.tracer_cfg.get("point_lights_json_default_spot_blend", 0.3))  # streetlights: add_local_lights.py spot_blend 0.3 (not in the json)
+        entries = []  # (meta, position, direction or None)
+        if "street" in include:
+            for L in data.get("streetlights", []):
+                entries.append((L, L["position"], L.get("direction") if L.get("type") == "SPOT" else None))
+        if "car" in include and data.get("car_lights"):
+            if frame_idx is None:
+                raise ValueError("point_lights_json car lights need the frame index.")
+            fi = int(frame_idx) + int(self.tracer_cfg.get("point_lights_json_frame_offset", 0))
+            frames = data["car_lights"]["frames"]
+            row = frames.get(str(fi)) if isinstance(frames, dict) else frames[fi]
+            if row is None:
+                raise KeyError(f"no car-light row for frame {fi} in {path}")
+            for meta, (pos, dirn) in zip(data["car_lights"]["lights"], row):
+                entries.append((meta, pos, dirn if meta.get("type") == "SPOT" else None))
+        out = []
+        for meta, pos, dirn in entries:
+            p = torch.tensor([*pos, 1.0], dtype=torch.float32, device=self.device)
+            if T is not None:
+                p = T @ p
+            power = float(meta["power_w"]) * scale / (4.0 * math.pi)
+            col = meta.get("color_rgb", [1.0, 1.0, 1.0])
+            light = {"position": p[:3].tolist(), "intensity": [power * float(c) for c in col]}
+            if dirn is not None and meta.get("spot_size_deg"):
+                d = torch.tensor(dirn, dtype=torch.float32, device=self.device)
+                if T is not None:
+                    d = T[:3, :3] @ d
+                half = math.radians(float(meta["spot_size_deg"])) / 2.0
+                cos_out = math.cos(half)
+                blend = meta.get("spot_blend", None)
+                blend = default_blend if blend is None else float(blend)
+                cos_in = min(1.0, cos_out + blend * (1.0 - cos_out))
+                light.update(direction=(d / d.norm().clamp_min(1e-6)).tolist(),
+                             outer_angle_deg=math.degrees(half), inner_angle_deg=math.degrees(math.acos(cos_in)))
+            out.append(light)
+        return out
 
     def _load_point_lights_from_file(self):
         if self.tracer_cfg is None:
@@ -1365,6 +1461,13 @@ class MultiTrainer(BasicTrainer):
         rays_d = sampling_dirs.permute(1, 0, 2).reshape(L, N, 1, 3)  # (L, N, 1, 3)
         if skip_delta is not None:
             rays_o = rays_o + rays_d * skip_delta
+        if self.tracer_cfg.get("point_light_shadow_bounded", False):
+            # stop shadow rays point_light_shadow_margin (m) before the light, so the lamp housing and whatever lies behind the
+            # light (a wall, the car body behind a headlight) do not shadow it. Encoded as |dir| = 100 + t_max, read by the
+            # 3dgrt raygen in third_party/3dgrut (referenceOptix.cu); unit directions keep the unbounded behaviour.
+            margin = float(self.tracer_cfg.get("point_light_shadow_margin", 0.3))
+            t_max = light_dists.permute(1, 0).reshape(L, N, 1, 1) - (skip_delta or 0.0) - margin
+            rays_d = rays_d * (100.0 + t_max.clamp_min(1e-3))
 
         T_to_world = torch.eye(4, dtype=rays_o.dtype, device=rays_o.device)[None].expand(L, -1, -1)
         gpu_batch = Batch(T_to_world=T_to_world, rays_ori=rays_o, rays_dir=rays_d)
@@ -1587,8 +1690,20 @@ class MultiTrainer(BasicTrainer):
         N, num_sample_rays = sampling_dirs.shape[0], sampling_dirs.shape[1]
         
         
+        # eval diagnostics (default 1 = off): global or per-channel [r,g,b] albedo scale (clamped to 1) and light scale applied in PBR shading only
+        albedo_scale = self.tracer_cfg.get("albedo_scale", 1.0); light_scale = self.tracer_cfg.get("light_scale", 1.0)
+        albedo_max = float("inf") if self.tracer_cfg.get("albedo_scale_noclamp", False) else 1.0
+        if not isinstance(albedo_scale, (int, float)):  # per-channel [r, g, b]
+            albedos = (albedos * torch.tensor(list(albedo_scale), dtype=albedos.dtype, device=albedos.device)).clamp(max=albedo_max)
+        elif albedo_scale != 1.0:
+            albedos = (albedos * albedo_scale).clamp(max=albedo_max)
+        if "AlbedoGain" in self.models:  # learned global albedo multiplier (only when model.AlbedoGain is configured)
+            albedos = (albedos * self.models["AlbedoGain"].gain()).clamp(max=1.0)
+
         # query light -> (N, num_sample_rays, 3)
         direct_lights = sky_model.query_light(l=sampling_dirs)
+        if light_scale != 1.0:
+            direct_lights = direct_lights * light_scale
      
         # (N, num_sample_rays, 3)
         lights = direct_lights * visibilities.reshape(N, num_sample_rays, 1)
@@ -1649,7 +1764,7 @@ class MultiTrainer(BasicTrainer):
 
         if torch.isnan(pbr_color).any() or torch.isinf(pbr_color).any():
             print("pbr_color is nan or inf")
-            import pdb; pdb.set_trace()
+            raise RuntimeError("models/trainers/scene_graph.py:1681: stopped (was a live pdb; a detached job would hang silently)")
 
         results = {
             "pbr_color": pbr_color,
@@ -1705,7 +1820,9 @@ class MultiTrainer(BasicTrainer):
                 denom = timestamps[frame1] - timestamps[frame0]
                 alpha = float(((t - timestamps[frame0]) / (denom + 1e-12)).detach().cpu().item())
 
-        active = frame0 != frame1 and alpha > 1e-8 and alpha < 1.0 - 1e-8
+        # fractional-time object interpolation is only for eval camera interpolation (tools/eval.py --camera_interp_steps);
+        # training and normal eval keep the nearest-frame path
+        active = getattr(self, "temporal_interp_enabled", False) and frame0 != frame1 and alpha > 1e-8 and alpha < 1.0 - 1e-8
         return {
             "nearest_frame": nearest,
             "frame0": int(frame0),
@@ -1828,7 +1945,7 @@ class MultiTrainer(BasicTrainer):
                 emitter_point_light_positions, emitter_point_light_intensities = self._build_eval_headlights(processed_cam)
             
             if emitter_direct_light_mode == "point_lights":
-                cfg_light_positions, cfg_light_intensities, _, _, _, _ = self._load_point_lights()
+                cfg_light_positions, cfg_light_intensities, _, _, _, _ = self._load_point_lights(image_infos["frame_idx"][0, 0].item())
                 if emitter_point_light_positions is None or emitter_point_light_positions.shape[0] == 0:
                     emitter_point_light_positions, emitter_point_light_intensities = cfg_light_positions, cfg_light_intensities
                 elif cfg_light_positions is not None and cfg_light_positions.shape[0] > 0:
@@ -1876,7 +1993,45 @@ class MultiTrainer(BasicTrainer):
             else:
                 outputs["prior_envmap"] = None
             
+            # eval diagnostics (default off): shade with constant / GT G-buffers instead of the rasterized ones
+            # (tracer.override_metallic = <value> | "gt", tracer.override_normal = "gt"; GT = image_infos blender_*, needs
+            # data.pixel_source.load_gt_intrinsic=true; the GT normal is in the outputs["normal"] camera convention)
+            if not self.training:
+                override_metallic = self.tracer_cfg.get("override_metallic", None)
+                if override_metallic is not None:
+                    if override_metallic == "gt":
+                        outputs["metallic"] = image_infos["blender_metallic"].reshape(outputs["metallic"].shape).to(outputs["metallic"])
+                    else:
+                        outputs["metallic"] = torch.full_like(outputs["metallic"], float(override_metallic))
+                if self.tracer_cfg.get("override_normal", None) == "gt":
+                    n_cam = F.normalize(image_infos["blender_normal"].to(outputs["world_normal"]), dim=-1).clone()
+                    n_cam[..., 1:] = -n_cam[..., 1:]  # undo the y / z negation of outputs["normal"]
+                    outputs["world_normal"] = F.normalize(n_cam @ processed_cam.camtoworlds[:3, :3].T, dim=-1)
+
             # build the BVH
+            # eval diagnostic (default off): shadow rays treat Gaussians with opacity > tracer.shadow_opacity_harden as
+            # fully opaque (the BVH is built from the hardened copy; rasterized buffers already use the original gs)
+            shadow_opacity_harden = self.tracer_cfg.get("shadow_opacity_harden", None)
+            if shadow_opacity_harden is not None:
+                gs = copy.copy(gs)
+                gs._opacities = torch.where(gs._opacities > shadow_opacity_harden, torch.ones_like(gs._opacities), gs._opacities)
+            # eval diagnostic (default off): shadow rays see opacity' = min(1, s * opacity), s = tracer.shadow_opacity_mult
+            shadow_opacity_mult = self.tracer_cfg.get("shadow_opacity_mult", None)
+            if shadow_opacity_mult is not None:
+                gs = copy.copy(gs)
+                gs._opacities = (gs._opacities * shadow_opacity_mult).clamp(max=1.0)
+            # eval option (default off): shadow rays ignore Gaussians with opacity < tracer.shadow_opacity_min (near-transparent
+            # floaters that are invisible in RGB but add up along long headlight shadow rays); opaque occluders keep full shadows
+            shadow_opacity_min = self.tracer_cfg.get("shadow_opacity_min", None)
+            if shadow_opacity_min is not None:
+                gs = copy.copy(gs)
+                gs._opacities = torch.where(gs._opacities < shadow_opacity_min, torch.zeros_like(gs._opacities), gs._opacities)
+            # eval diagnostic (default off): shadow rays see every Gaussian with its (activated) scales multiplied by
+            # tracer.shadow_scale_mult, a fatter footprint that closes gaps between occluder Gaussians
+            shadow_scale_mult = self.tracer_cfg.get("shadow_scale_mult", None)
+            if shadow_scale_mult is not None:
+                gs = copy.copy(gs)
+                gs._scales = gs._scales * shadow_scale_mult
             time_cuda("build_acc", lambda: self.build_acc(gs, rebuild=True))
             
             use_raytraced_depth = self.tracer_cfg.get('use_raytraced_depth', False)
@@ -1927,7 +2082,7 @@ class MultiTrainer(BasicTrainer):
                     self._build_eval_headlight_spot_params(processed_cam, Lh)
             point_lights_use_envmap = self.tracer_cfg.get("point_lights_use_envmap", True)
             if direct_light_mode == "point_lights":
-                cfg_light_positions, cfg_light_intensities, cfg_spot_dirs, cfg_spot_inner_cos, cfg_spot_outer_cos, cfg_spot_enabled = self._load_point_lights()
+                cfg_light_positions, cfg_light_intensities, cfg_spot_dirs, cfg_spot_inner_cos, cfg_spot_outer_cos, cfg_spot_enabled = self._load_point_lights(image_infos["frame_idx"][0, 0].item())
                 if point_light_positions is None or point_light_positions.shape[0] == 0:
                     point_light_positions, point_light_intensities = cfg_light_positions, cfg_light_intensities
                     point_light_spot_dirs, point_light_spot_inner_cos, point_light_spot_outer_cos, point_light_spot_enabled = (
@@ -1974,6 +2129,9 @@ class MultiTrainer(BasicTrainer):
                 print("Using indirect light for PBR")
                 
             only_diffuse = self.tracer_cfg.get('only_diffuse', False)
+            # optional (default off): diffuse-only PBR during training until global step only_diffuse_until_step
+            if self.training and self.step < self.tracer_cfg.get('only_diffuse_until_step', -1):
+                only_diffuse = True
             if only_diffuse and verbose:
                 print("Using only diffuse for PBR")
             
@@ -2190,6 +2348,12 @@ class MultiTrainer(BasicTrainer):
                                 timing=timing,
                             ),
                         ) # [N, num_sample_rays], [N, num_sample_rays, 3], [N, num_sample_rays], [N, num_sample_rays, 3], [N, num_sample_rays]
+                    if self.tracer_cfg.get("shadow_vis_one", False):  # eval diagnostic (default off): no shadowing, every light sample visible
+                        visibilities = torch.ones_like(visibilities)
+                    if self.tracer_cfg.get("shadow_vis_binarize", False):  # eval diagnostic (default off): visibility -> {0, 1} at 0.5
+                        visibilities = (visibilities >= 0.5).to(visibilities.dtype)
+                    if self.tracer_cfg.get("shadow_vis_detach", False):  # (default off) no gradient through shadow-ray visibility
+                        visibilities = visibilities.detach()                # so shadows cannot bake into geometry / opacity
                 
                 # # debugging: count visibility
                 # print("Debugging visibility statistics:")
@@ -2549,10 +2713,12 @@ class MultiTrainer(BasicTrainer):
                 )
         # import pdb; pdb.set_trace
         
+
         # convert to sRGB space (assume prior albedo images are in sRGB space, so we apply gamma correction to albedo to convert it to sRGB space)
         outputs["albedo"] = time_cuda(
             "albedo_srgb",
-            lambda: torch.pow(outputs["albedo"].clamp(0.0, 1.0), 1.0/2.2),
+            lambda: (linear_to_srgb(outputs["albedo"].clamp(0.0, 1.0)) if getattr(self, 'gamma_curve', 'power') == 'srgb'
+                     else torch.pow(outputs["albedo"].clamp(0.0, 1.0), 1.0/2.2)),
         )
 
 
@@ -2569,15 +2735,19 @@ class MultiTrainer(BasicTrainer):
                     lambda: torch.pow(outputs["metallic"].clamp(0.0, 1.0), 1.0/2.2),
                 )
         
-        # soft clip
+
+        # clip to <= 1: soft (soft_clip) or hard (straight-through min(x, 1), used by the released models)
         if self.use_pbr:
+            clip_mode = self.render_cfg.get('pbr_clip_mode', 'soft')
+            assert clip_mode in ("soft", "hard"), f"unknown pbr_clip_mode {clip_mode}"
+            clip_fn = soft_clip if clip_mode == "soft" else hard_clip_st
             outputs["pbr_color"] = time_cuda(
-                "soft_clip_pbr_color",
-                lambda: soft_clip(outputs["pbr_color"]),
+                f"{clip_mode}_clip_pbr_color",
+                lambda: clip_fn(outputs["pbr_color"]),
             )
             outputs["pbr_transport"] = time_cuda(
-                "soft_clip_pbr_transport",
-                lambda: soft_clip(outputs["pbr_transport"]),
+                f"{clip_mode}_clip_pbr_transport",
+                lambda: clip_fn(outputs["pbr_transport"]),
             )
         
         # gamma correction
@@ -2820,7 +2990,7 @@ class MultiTrainer(BasicTrainer):
             if torch.isnan(Ll1_pbr).any()\
                 or torch.isinf(Ll1_pbr).any():
                 logger.warning("NaN loss detected in PBR loss")
-                import pdb; pdb.set_trace()
+                raise RuntimeError("models/trainers/scene_graph.py:2850: stopped (was a live pdb; a detached job would hang silently)")
             
             
             # transport loss
@@ -2915,7 +3085,8 @@ class MultiTrainer(BasicTrainer):
                 metallic_tv_loss = self.metallic_tv_loss_fn(outputs["metallic"], gt_occupied_mask)
                 loss_dict.update({"metallic_tv_loss": self.losses_dict.metallic_tv.w * metallic_tv_loss})
             
-            # env scale invariant loss
+            # env_scaleinv: despite the name, NOT scale-invariant: plain log-domain MSE between Sky.base and log(DL prior), per
+            # pixel, no solid-angle weight, on the full equirect or one hemisphere (hemisphere = lower | upper); name kept for config compat
             if self.env_scaleinv_loss_fn is not None:
                 
                 if ("prior_envmap" in outputs and outputs["prior_envmap"] is not None and self.losses_dict.env_scaleinv.w > 0 \
@@ -2929,10 +3100,24 @@ class MultiTrainer(BasicTrainer):
                     #     envmap=outputs["envmap"],
                     #     prior_envmap=outputs["prior_envmap"]
                     # )
-                    env_scaleinv_loss = self.env_scaleinv_loss_fn(
-                        envmap=outputs["base_envmap"],
-                        prior_envmap=torch.log(outputs["prior_envmap"]),
-                    )
+                    hemi = self.losses_dict.env_scaleinv.get("hemisphere", None)
+                    if hemi is None:
+                        env_scaleinv_loss = self.env_scaleinv_loss_fn(
+                            envmap=outputs["base_envmap"],
+                            prior_envmap=torch.log(outputs["prior_envmap"]),
+                        )
+                    else:
+                        # prior term on one hemisphere only (default off): tracer env_scaleinv.hemisphere = lower | upper.
+                        # Sky.base pixel -> l' (u = atan2(l'x, -l'z)/2pi + 0.5, v = acos(l'y)/pi), training world
+                        # l = l' @ T (Sky transform); training-world up = -y, so below the horizon <=> l_y > 0
+                        base = outputs["base_envmap"]; Hb, Wb = base.shape[:2]
+                        th = (torch.arange(Hb, device=base.device) + 0.5) / Hb * np.pi
+                        ph = ((torch.arange(Wb, device=base.device) + 0.5) / Wb - 0.5) * 2 * np.pi
+                        T_, P_ = torch.meshgrid(th, ph, indexing="ij")
+                        lp = torch.stack([torch.sin(T_) * torch.sin(P_), torch.cos(T_), -torch.sin(T_) * torch.cos(P_)], -1)
+                        l_y = (lp @ self.models["Sky"].transform.to(lp.dtype))[..., 1]
+                        hm = (l_y > 0) if hemi == "lower" else (l_y <= 0)
+                        env_scaleinv_loss = ((base - torch.log(outputs["prior_envmap"])) ** 2)[hm].mean()
                     
                     w = self.losses_dict.env_scaleinv.w
                     decay_start_step = self.losses_dict.env_scaleinv.get("decay_start_step", None)
@@ -2947,6 +3132,14 @@ class MultiTrainer(BasicTrainer):
                     
                     loss_stat_dict["env_scaleinv_w"] = w
                     loss_dict.update({"env_scaleinv_loss": w * env_scaleinv_loss})
+
+            # optional envmap energy anchor (default off): |log mean(env) - log mean(prior)|, pins the overall light scale
+            env_energy_cfg = self.losses_dict.get("env_energy", None)
+            if env_energy_cfg is not None and env_energy_cfg.get("w", 0.0) > 0 \
+                    and outputs.get("prior_envmap", None) is not None \
+                    and (env_energy_cfg.get("start_step", None) is None or step >= env_energy_cfg.start_step):
+                env_energy = torch.log(outputs["envmap"].mean()) - torch.log(outputs["prior_envmap"].mean())
+                loss_dict.update({"env_energy_loss": env_energy_cfg.w * env_energy.abs()})
                 # else:
                 #     if step % 100 == 0:
                 #         logger.warning("prior_envmap not found in outputs for env_scaleinv_loss")

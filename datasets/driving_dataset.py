@@ -129,6 +129,9 @@ class DrivingDataset(SceneDataset):
         
     @property
     def instance_num(self):
+        # no instances loaded (e.g. footage scenes with LiDAR but load_objects=False): 0, not a crash
+        if getattr(self.pixel_source, "instances_pose", None) is None:
+            return 0
         return len(self.pixel_source.instances_pose[0])
     
     @property
@@ -310,9 +313,12 @@ class DrivingDataset(SceneDataset):
 
         NOTE: pts are in object coordinate system
         """
-        if self.lidar_source is None or self.instance_num == 0:
+        use_depth = self.lidar_source is None and self._has_depth_instance_maps()
+        if (self.lidar_source is None and not use_depth) or self.instance_num == 0:
             logger.warning("No lidar or instances available, returning empty init objects.")
             return {}
+        if use_depth:
+            logger.info("No lidar: initializing instances from GT depth + instance id maps")
         if self.type == "KITTI":
             traj_length_thres = 5.0
             logger.info(f"For KITTI dataset, the trajectory length threshold is set \
@@ -320,8 +326,12 @@ class DrivingDataset(SceneDataset):
 
         instance_dict = {}
         for fi in range(self.frame_num):
-            lidar_dict = self.lidar_source.get_lidar_rays(fi)
-            lidar_pts = lidar_dict["lidar_origins"] + lidar_dict["lidar_viewdirs"] * lidar_dict["lidar_ranges"]
+            if use_depth:
+                lidar_pts, frame_colors = self._depth_instance_points(fi)
+            else:
+                lidar_dict = self.lidar_source.get_lidar_rays(fi)
+                lidar_pts = lidar_dict["lidar_origins"] + lidar_dict["lidar_viewdirs"] * lidar_dict["lidar_ranges"]
+                frame_colors = self.lidar_source.colors[lidar_dict["lidar_mask"]]
             for ins_id in range(self.instance_num):
                 instance_active = self.pixel_source.per_frame_instance_mask[fi, ins_id]
                 o_type = self.pixel_source.instances_model_types[ins_id].item()
@@ -370,7 +380,7 @@ class DrivingDataset(SceneDataset):
                     & (o_pts[:, 2] < o_size[2] / 2)
                 )
                 valid_pts = o_pts[mask]
-                valid_colors = self.lidar_source.colors[lidar_dict["lidar_mask"]][mask]
+                valid_colors = frame_colors[mask]
                 # valid_flows = lidar_dict["lidar_flows"][mask]
                 instance_dict[ins_id]["pts"].append(valid_pts)
                 instance_dict[ins_id]["colors"].append(valid_colors)
@@ -401,7 +411,7 @@ class DrivingDataset(SceneDataset):
                 logger.info(f"Instance {ins_id} has {instance_dict[ins_id]['num_pts']} lidar sample points")
             except RuntimeError as e:
                 print(f"Error in instance {ins_id}: {e}")
-                import pdb; pdb.set_trace()
+                raise RuntimeError("datasets/driving_dataset.py:411: stopped (was a live pdb; a detached job would hang silently)")
         
         if only_moving:
             # consider only the instances with non-zero flows
@@ -442,8 +452,42 @@ class DrivingDataset(SceneDataset):
                 )
         return instance_dict
     
+    def _has_depth_instance_maps(self) -> bool:
+        cams = list(self.pixel_source.camera_data.values())
+        return len(cams) > 0 and all(
+            getattr(c, "instance_id_maps", None) is not None and getattr(c, "lidar_depth_maps", None) is not None
+            for c in cams
+        )
+
+    def _depth_instance_points(self, fi: int, max_pts_per_cam: int = 20000):
+        """World points (and colors) of all dynamic-instance pixels at frame fi, back-projected with
+        the GT z-depth (synthetic scenes without lidar). Instance membership is then decided by the
+        box test in get_init_objects, as for lidar points."""
+        pts, cols = [], []
+        for cam in self.pixel_source.camera_data.values():
+            ids = cam.instance_id_maps[fi].to(self.device)
+            depth = cam.lidar_depth_maps[fi].to(self.device)
+            v, u = torch.nonzero((ids > 0) & (depth > 0), as_tuple=True)
+            if len(v) == 0:
+                continue
+            if len(v) > max_pts_per_cam:
+                keep = torch.randperm(len(v), device=v.device)[:max_pts_per_cam]
+                v, u = v[keep], u[keep]
+            K = cam.intrinsics[fi].to(self.device)
+            d = depth[v, u]
+            x = (u.float() + 0.5 - K[0, 2]) / K[0, 0] * d
+            y = (v.float() + 0.5 - K[1, 2]) / K[1, 1] * d
+            p_cam = torch.stack([x, y, d], dim=-1)
+            pts.append(transform_points(p_cam, cam.cam_to_worlds[fi].to(self.device)))
+            cols.append(cam.images[fi].to(self.device)[v, u][:, :3])
+        if not pts:
+            empty = torch.empty(0, 3, device=self.device)
+            return empty, empty
+        return torch.cat(pts, dim=0), torch.cat(cols, dim=0)
+
     def get_init_smpl_objects(self, only_moving: bool = False, traj_length_thres: float = 0.5):
-        if self.lidar_source is None:
+        use_depth = self.lidar_source is None and self._has_depth_instance_maps()
+        if self.lidar_source is None and not use_depth:
             logger.warning("No lidar source available, returning empty SMPL init objects.")
             return {}
         if not hasattr(self.pixel_source, "smpl_human_all") or len(self.pixel_source.smpl_human_all) == 0:
@@ -485,8 +529,12 @@ class DrivingDataset(SceneDataset):
                 collected_lidar_pts = []
                 collected_lidar_colors = []
                 for fi in range(self.frame_num):
-                    lidar_dict = self.lidar_source.get_lidar_rays(fi)
-                    lidar_pts = lidar_dict["lidar_origins"] + lidar_dict["lidar_viewdirs"] * lidar_dict["lidar_ranges"]
+                    if use_depth:
+                        lidar_pts, frame_colors = self._depth_instance_points(fi)
+                    else:
+                        lidar_dict = self.lidar_source.get_lidar_rays(fi)
+                        lidar_pts = lidar_dict["lidar_origins"] + lidar_dict["lidar_viewdirs"] * lidar_dict["lidar_ranges"]
+                        frame_colors = self.lidar_source.colors[lidar_dict["lidar_mask"]]
                     instance_active = self.pixel_source.per_frame_instance_mask[fi, ins_id]
                     if not instance_active:
                         continue
@@ -507,7 +555,7 @@ class DrivingDataset(SceneDataset):
                         & (o_pts[:, 2] < o_size[2] / 2)
                     )
                     valid_pts = o_pts[mask]
-                    valid_colors = self.lidar_source.colors[lidar_dict["lidar_mask"]][mask]
+                    valid_colors = frame_colors[mask]
                     # valid_flows = lidar_dict["lidar_flows"][mask]
                     collected_lidar_pts.append(valid_pts)
                     collected_lidar_colors.append(valid_colors)
@@ -524,7 +572,7 @@ class DrivingDataset(SceneDataset):
                         pts = torch.cat(collected_lidar_pts, dim=0)
                         colors = torch.cat(collected_lidar_colors, dim=0)
                 except Exception as e:
-                    import pdb; pdb.set_trace()
+                    raise RuntimeError("datasets/driving_dataset.py:572: stopped (was a live pdb; a detached job would hang silently)")
                 
                 instance_dict[ins_id] = {
                     "node_type": "SMPLNodes",
@@ -649,7 +697,12 @@ class DrivingDataset(SceneDataset):
         return valid_mask
 
     def split_train_test(self):
-        if self.data_cfg.pixel_source.test_image_stride != 0:
+        # optional explicit test frames (data.pixel_source.test_frame_ids: local timesteps, i.e. relative to start_timestep;
+        # default null = the stride rule below), e.g. a contiguous hold-out [38, ..., 50]
+        test_frame_ids = self.data_cfg.pixel_source.get("test_frame_ids", None)
+        if test_frame_ids is not None:
+            test_timesteps = np.array(sorted(int(t) for t in test_frame_ids if 0 <= int(t) < self.num_img_timesteps))
+        elif self.data_cfg.pixel_source.test_image_stride != 0:
             test_timesteps = np.arange(
                 # it makes no sense to have test timesteps before the start timestep
                 self.data_cfg.pixel_source.test_image_stride,

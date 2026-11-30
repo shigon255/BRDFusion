@@ -49,6 +49,7 @@ SCHEDULER_RHO="${SCHEDULER_RHO:-7.0}"
 STRENGTHS="${STRENGTHS:-}"
 SIGMAS="${SIGMAS:-}"
 INTRINSICS="${INTRINSICS:-albedo normal normalized_depth roughness metallic}"
+START_FRAME_OFFSET="${START_FRAME_OFFSET:-0}"
 
 INVERSE_INPUT_ROOT="${INVERSE_INPUT_ROOT:-$BRDFUSION_ROOT/outputs/drivestudio/test2/intrinsic_refinement/raw_intrinsic}"
 INVERSE_OUTPUT_ROOT="${INVERSE_OUTPUT_ROOT:-$BRDFUSION_ROOT/outputs/drivestudio/test2/intrinsic_refinement}"
@@ -150,6 +151,7 @@ case "$MODE" in
       --output_root "$INVERSE_OUTPUT_ROOT" \
       --tmp_root "$TMP_ROOT" \
       --intrinsics ${INTRINSICS} \
+      --start_frame_offset "$START_FRAME_OFFSET" \
       "${SD_CONTROL_FLAGS[@]}" \
       --seed "$SEED" \
       --chunk_size "$CHUNK_SIZE" \

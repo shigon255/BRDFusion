@@ -40,6 +40,7 @@ STAGE_GROUPS = {
     "render": ["render"],
     "gen_render": ["gen_render"],
     "compute_metrics": ["compute_metrics"],
+    "evaluate": ["evaluate"],
 }
 
 STAGE_ALIASES = {
@@ -47,17 +48,13 @@ STAGE_ALIASES = {
 }
 
 PRESET_CONFIGS = {
-    ("self", 1): "configs/pipeline/self_1cam_repro.yaml",
-    ("self", 3): "configs/pipeline/self_3cam_repro.yaml",
     ("waymo", 1): "configs/pipeline/waymo_1cam_repro.yaml",
-    ("waymo", 3): "configs/pipeline/waymo_3cam_repro.yaml",
+    ("synthetic", 1): "configs/pipeline/synthetic_1cam.yaml",
 }
 
 DATASET_CONFIGS = {
-    ("self", 1): "self/brdfusion_1cam",
-    ("self", 3): "self/brdfusion_3cams",
     ("waymo", 1): "waymo/brdfusion_1cam",
-    ("waymo", 3): "waymo/brdfusion_3cams",
+    ("synthetic", 1): "self/synthetic_1cam",
 }
 
 CAM_IDS = {
@@ -271,6 +268,34 @@ def _scene_root(dataset_kind: str, data_root: str | None, scene_idx: object) -> 
     return None
 
 
+def _refined_prior_layout(cfg, stage1a_dir: str, gen_refine_tag: str):
+    """Root and attribute folders written by gen_refine_intrinsics."""
+    if str(cfg.get("gen_refine_mode", "lossless")) == "lossless":
+        root = os.path.join(stage1a_dir, "gen_refine", f"refined_sigma{cfg.get('gen_refine_sigma', 17)}")
+        return root, ["albedo", "roughness", "metallic"]
+    root = os.path.join(stage1a_dir, "intrinsic_refinement", f"refined_intrinsic_w{gen_refine_tag}", "images")
+    return root, ["normal", "normalized_depth", "albedo", "roughness", "metallic"]
+
+
+def _relight_envmap(light_dir: str) -> str:
+    """Environment map of a synthetic-scene light directory: lighting.json hdri_copy, else the only .exr in it."""
+    meta = os.path.join(light_dir, "lighting.json")
+    if os.path.isfile(meta):
+        with open(meta) as f:
+            name = json.load(f).get("hdri_copy")
+        if name:
+            return os.path.join(light_dir, name)
+    exrs = sorted(f for f in os.listdir(light_dir) if f.endswith(".exr")) if os.path.isdir(light_dir) else []
+    return os.path.join(light_dir, exrs[0] if exrs else os.path.basename(light_dir) + ".exr")
+
+
+def _prior_dir_map(scene_root: str | None, postfix: object = "") -> Dict[str, str]:
+    postfix = "" if postfix is None else str(postfix)
+    names = {"albedo": "albedo", "roughness": "roughness", "metallic": "metallic", "normal": "normal", "mono_depth": "depth"}
+    root = scene_root or ""
+    return {key: os.path.join(root, f"diffusion_renderer_{name}{postfix}") for key, name in names.items()}
+
+
 def _prior_dir_opts(scene_root: str | None, postfix: object = "") -> str:
     if scene_root is None:
         return ""
@@ -358,6 +383,7 @@ def _materialize_config(args) -> tuple[Dict[str, object], Dict[str, object]]:
         args.dataset is not None
         or args.cams is not None
         or args.path_id is not None
+        or getattr(args, "scene_name", None) is not None
         or args.scene_idx is not None
         or args.data_root is not None
         or args.project is not None
@@ -369,10 +395,11 @@ def _materialize_config(args) -> tuple[Dict[str, object], Dict[str, object]]:
     )
 
     if use_dynamic_cli:
-        dataset_kind = args.dataset or _infer_dataset_kind(cfg.get("dataset", None))
+        dataset_arg = args.dataset or _infer_dataset_kind(cfg.get("dataset", None))
         cams = int(args.cams or _infer_cams(cfg) or 0)
-        if dataset_kind not in {"self", "waymo"}:
-            raise ValueError("Dynamic CLI requires --dataset self or --dataset waymo.")
+        if dataset_arg not in {"self", "waymo", "synthetic"}:
+            raise ValueError("Dynamic CLI requires --dataset synthetic, waymo or self.")
+        dataset_kind = "self" if dataset_arg == "synthetic" else dataset_arg
         if cams not in {1, 3}:
             raise ValueError("Dynamic CLI requires --cams 1 or --cams 3.")
 
@@ -394,7 +421,14 @@ def _materialize_config(args) -> tuple[Dict[str, object], Dict[str, object]]:
         external_relight_scene_idx = args.external_relight_scene_idx or cfg.get("external_relight_scene_idx", None)
         relight_tag = args.relight_tag or cfg.get("relight_tag", None)
 
-        if dataset_kind == "self":
+        if dataset_arg == "synthetic":
+            # synthetic scenes: <data_root>/<light>/ per scene, trained on the qwantani light
+            if args.scene_name is None and cfg.get("scene_name", None) is None:
+                raise ValueError("Synthetic scenes require --scene_name (e.g. synthetic_s1).")
+            scene_name = args.scene_name or cfg.get("scene_name")
+            scene_idx = args.scene_idx or cfg.get("scene_idx", "qwantani_moon_noon_puresky_4k")
+            data_root = args.data_root or os.path.join("data", "synthetic", scene_name)
+        elif dataset_kind == "self":
             if path_id is None:
                 raise ValueError("Self dataset requires --path_id for dynamic derivation.")
             scene_idx = args.scene_idx or cfg.get("scene_idx", "qwantani_moon_noon_puresky_4k")
@@ -429,7 +463,7 @@ def _materialize_config(args) -> tuple[Dict[str, object], Dict[str, object]]:
                 relight_tag = f"relight_{_safe_tag(relight_scene_idx)}"
 
         cfg.update({
-            "dataset": DATASET_CONFIGS[(dataset_kind, cams)],
+            "dataset": DATASET_CONFIGS[(dataset_arg, cams)],
             "dataset_kind": dataset_kind,
             "cams": cams,
             "cam_ids": CAM_IDS[cams],
@@ -439,11 +473,18 @@ def _materialize_config(args) -> tuple[Dict[str, object], Dict[str, object]]:
             "end_timestep": end,
             "num_timesteps": num_frames,
             "test_image_stride": test_stride,
-            "project": args.project or _default_project(dataset_kind, cams, scene_idx, path_id),
+            "project": args.project or (
+                f"{scene_name}_{cams}cam" if dataset_arg == "synthetic" else _default_project(dataset_kind, cams, scene_idx, path_id)
+            ),
             "light_prior_path": light_prior_path,
         })
         if args.start_timestep is not None:
-            cfg["render_start_timestep"] = start
+            # render_start_timestep is consumed as --eval_start_timestep, which eval.py
+            # validates/uses as an offset into the already start/end-restricted loaded
+            # dataset (relative, 0-based) -- not the absolute scene frame number. Rendering
+            # "the whole trained range" means starting at the loaded dataset's relative 0,
+            # regardless of what absolute start_timestep the data was loaded from.
+            cfg["render_start_timestep"] = 0
         if args.num_frames is not None or args.end_timestep is not None:
             cfg["render_num_timesteps"] = num_frames
         if args.output_root is not None:
@@ -503,6 +544,17 @@ def _materialize_config(args) -> tuple[Dict[str, object], Dict[str, object]]:
 
     _set_render_targets_from_cli(cfg, args.render_target, args.view_source)
     _apply_stage_env_overrides(cfg, args.stage_env)
+    # Per-invocation strength / ablation overrides (take precedence over YAML).
+    if getattr(args, "gen_refine_strengths", None) is not None:
+        cfg["gen_refine_strengths"] = args.gen_refine_strengths
+    if getattr(args, "gen_render_strengths", None) is not None:
+        cfg["gen_render_strengths"] = args.gen_render_strengths
+    if getattr(args, "skip_gen_refine", False):
+        cfg["skip_gen_refine"] = True
+    if getattr(args, "init_dr_postfix", None) is not None:
+        cfg["init_dr_postfix"] = args.init_dr_postfix
+    if getattr(args, "render_extra_opts", None) is not None:
+        cfg["render_extra_opts"] = args.render_extra_opts
     return cfg, {"static_preset": static_preset, "dynamic_context": dynamic_context}
 
 
@@ -658,7 +710,7 @@ def _enabled_render_targets(
             "target_label": target_label,
             "raw_root": raw_root,
             "raw_metric_root": os.path.join(raw_root, "videos"),
-            "metric_dir": os.path.join(run_root, "metrics", target_label),
+            "metric_dir": os.path.join(run_root, "metrics", f"{target_label}_w{gen_render_tag}"),
             "gen_root": gen_root,
             "gen_video_root": os.path.join(gen_root, "videos"),
             "postfix": postfix,
@@ -818,7 +870,7 @@ def _default_stage_commands(cfg) -> Dict[str, str]:
     repo_root = os.path.abspath(cfg.get("repo_root", os.getcwd()))
     output_root = _abs(repo_root, cfg.get("output_root", "work_dirs"))
     project = cfg.get("project", "brdfusion")
-    dataset = cfg.get("dataset", "self/brdfusion_1cam")
+    dataset = cfg.get("dataset", "self/synthetic_1cam")
     dataset_kind = str(dataset).split("/")[0]
     config_file = _abs(repo_root, cfg.get("config_file", "configs/omnire.yaml"))
     scene_idx = cfg.get("scene_idx", None)
@@ -831,6 +883,7 @@ def _default_stage_commands(cfg) -> Dict[str, str]:
     train_stage1a_python = _operation_python(cfg, "train_stage1a", repo_root, stage="train_stage1a", role="main")
     gen_refine_render_run = _operation_run(cfg, "render", stage="gen_refine_intrinsics", role="main")
     gen_refine_run = _operation_run(cfg, "gen_refine", stage="gen_refine_intrinsics", role="diffusion_renderer")
+    gen_refine_render_python = _operation_python(cfg, "render", repo_root, stage="gen_refine_intrinsics", role="main")
     gen_refine_python = _operation_python(cfg, "gen_refine", repo_root, stage="gen_refine_intrinsics", role="diffusion_renderer")
     train_stage1b_python = _operation_python(cfg, "train_stage1b", repo_root, stage="train_stage1b", role="main")
     train_stage2_python = _operation_python(cfg, "train_stage2_light", repo_root, stage="train_stage2_light", role="main")
@@ -853,9 +906,9 @@ def _default_stage_commands(cfg) -> Dict[str, str]:
         common_opts.append(f"data.scene_idx={_quote(scene_idx)}")
     if data_root is not None:
         common_opts.append(f"data.data_root={_quote(data_root)}")
-    opts = " ".join(common_opts)
+    opts = _join([" ".join(common_opts), _opts(cfg.get("train_extra_opts", None))])
 
-    light_prior_path = _derive_light_prior_path(repo_root, dataset_kind, data_root, scene_idx, cfg.get("light_prior_path", None))
+    light_prior_path = (_derive_light_prior_path(repo_root, dataset_kind, data_root, scene_idx, cfg.get("light_prior_path", None)) if _as_bool(cfg.get("use_light_prior", True), True) else None)
     light_opts = opts
     if light_prior_path is not None:
         light_opts = _join([opts, f"model.Sky.params.prior_path={_quote(light_prior_path)}"])
@@ -877,7 +930,7 @@ def _default_stage_commands(cfg) -> Dict[str, str]:
         ),
     )
     num_timesteps = _default_prior_num_timesteps(cfg, end)
-    render_start_timestep = cfg.get("render_start_timestep", cfg.get("start_timestep", None))
+    render_start_timestep = cfg.get("render_start_timestep", 0)
     render_num_timesteps = cfg.get("render_num_timesteps", cfg.get("num_timesteps", None))
     pipeline_cfg = cfg.get("pipeline", {})
     check_priors = int(pipeline_cfg.get("check_priors", 0))
@@ -889,9 +942,15 @@ def _default_stage_commands(cfg) -> Dict[str, str]:
     stage1b_iters = int(cfg.get("stage1b_total_iters", cfg.get("stage1b_iters", cfg.get("stage1_iters", 30000))))
     stage2_delta = int(cfg.get("stage2_iters", 5000))
     stage3_delta = int(cfg.get("stage3_iters", 20000))
-    stage2_iters = int(cfg.get("stage2_total_iters", stage1b_iters + stage2_delta))
-    stage3_iters = int(cfg.get("stage3_total_iters", stage2_iters + stage3_delta))
     stage1b_resume_from_stage1a = bool(cfg.get("stage1b_resume_from_stage1a", False))
+    # When True: skip gen_refine_intrinsics + train_stage1b; Stage 2 resumes from
+    # stage1a checkpoint using un-refined (initial) priors.
+    skip_gen_refine = bool(cfg.get("skip_gen_refine", False))
+    # When skip_gen_refine, Stage 2 resumes from stage1a, so cumulative iters
+    # count from stage1a_iters rather than stage1b_iters.
+    stage1_effective_iters = stage1a_iters if skip_gen_refine else stage1b_iters
+    stage2_iters = int(cfg.get("stage2_total_iters", stage1_effective_iters + stage2_delta))
+    stage3_iters = int(cfg.get("stage3_total_iters", stage2_iters + stage3_delta))
 
     scaleinv_w = cfg.get("scaleinv_w", 0.1)
     scaleinv_w_final = cfg.get("scaleinv_w_final", None)
@@ -924,19 +983,35 @@ def _default_stage_commands(cfg) -> Dict[str, str]:
         f"refined_intrinsic_w{gen_refine_tag}",
         "images",
     )
-    refined_prior_opts = _join([
-        f"data.pixel_source.prior_dirs.normal={_quote(os.path.join(refined_intrinsic_root, 'normal'))}",
-        f"data.pixel_source.prior_dirs.mono_depth={_quote(os.path.join(refined_intrinsic_root, 'normalized_depth'))}",
-        f"data.pixel_source.prior_dirs.albedo={_quote(os.path.join(refined_intrinsic_root, 'albedo'))}",
-        f"data.pixel_source.prior_dirs.roughness={_quote(os.path.join(refined_intrinsic_root, 'roughness'))}",
-        f"data.pixel_source.prior_dirs.metallic={_quote(os.path.join(refined_intrinsic_root, 'metallic'))}",
-    ])
+    gen_refine_mode = str(cfg.get("gen_refine_mode", "lossless"))
+    gen_refine_sigma = cfg.get("gen_refine_sigma", 17)
+    gen_refine_seed = cfg.get("gen_refine_seed", 1000)
+    if gen_refine_mode == "lossless":
+        # Gen Refine refines the material priors only; normal and depth keep the initial DR priors.
+        refined_intrinsic_root, _ = _refined_prior_layout(cfg, stage1a_dir, gen_refine_tag)
+        _initial = _prior_dir_map(_scene_root(dataset_kind, data_root, scene_idx), cfg.get("init_dr_postfix", ""))
+        refined_prior_opts = _join([
+            f"data.pixel_source.prior_dirs.normal={_quote(_initial['normal'])}",
+            f"data.pixel_source.prior_dirs.mono_depth={_quote(_initial['mono_depth'])}",
+        ] + [
+            f"data.pixel_source.prior_dirs.{attr}={_quote(os.path.join(refined_intrinsic_root, attr))} "
+            f"data.pixel_source.prior_exts.{attr}=png"
+            for attr in ("albedo", "roughness", "metallic")
+        ])
+    else:
+        refined_prior_opts = _join([
+            f"data.pixel_source.prior_dirs.normal={_quote(os.path.join(refined_intrinsic_root, 'normal'))}",
+            f"data.pixel_source.prior_dirs.mono_depth={_quote(os.path.join(refined_intrinsic_root, 'normalized_depth'))}",
+            f"data.pixel_source.prior_dirs.albedo={_quote(os.path.join(refined_intrinsic_root, 'albedo'))}",
+            f"data.pixel_source.prior_dirs.roughness={_quote(os.path.join(refined_intrinsic_root, 'roughness'))}",
+            f"data.pixel_source.prior_dirs.metallic={_quote(os.path.join(refined_intrinsic_root, 'metallic'))}",
+        ])
 
     stage1a_extra_opts = _opts(cfg.get("stage1a_extra_opts", cfg.get("stage1_extra_opts", None)))
     stage1b_extra_opts = _opts(cfg.get("stage1b_extra_opts", cfg.get("stage1_extra_opts", None)))
     stage2_computed_opts = [
         f"trainer.losses.env_scaleinv.w={_quote(scaleinv_w)}",
-        f"trainer.losses.env_scaleinv.decay_start_step={stage1b_iters}",
+        f"trainer.losses.env_scaleinv.decay_start_step={stage1_effective_iters}",
         f"trainer.losses.env_scaleinv.decay_end_step={stage2_iters}",
     ]
     if scaleinv_w_final is not None:
@@ -1002,6 +1077,12 @@ def _default_stage_commands(cfg) -> Dict[str, str]:
             **_target_source_env(target),
         }
         if target["relight"]:
+            # scripts/applications/render.sh treats START as an ABSOLUTE scene frame number
+            # (it reads the checkpoint's own data.start_timestep from config.yaml and
+            # subtracts it internally) -- unlike render_checkpoint.sh below, which wants the
+            # already-relative render_start_timestep directly. Passing the relative value
+            # here would get offset a second time (e.g. 0 - 100 = -100).
+            env_vars["START"] = start
             env_vars.update({
                 "NEW_ENVMAP": target["relight_envmap_path"],
                 "NEW_ENVMAP_RES": cfg.get("relight_envmap_res", 1024),
@@ -1064,6 +1145,47 @@ def _default_stage_commands(cfg) -> Dict[str, str]:
             gen_render_run,
             f"bash {sdedit_script} sky",
             ")",
+        ])
+
+    def _evaluate_command() -> str:
+        """Released-results protocol (1 camera): PBR render, Gen. Render with raster G-buffer condition, metrics."""
+        if not one_cam:
+            return ""
+        scene_root = _scene_root(dataset_kind, data_root, scene_idx) or ""
+        eval_cfg = cfg.get("evaluate", {}) or {}
+        relights = []
+        if dataset_kind == "self":
+            for item in eval_cfg.get("relights", []) or []:
+                # "<light dir>" or {name: <light dir>, sigma: <SDEdit start sigma>}
+                light = item.get("name") if hasattr(item, "get") else item
+                sigma = item.get("sigma", None) if hasattr(item, "get") else None
+                entry = f"{light}={_relight_envmap(os.path.join(str(data_root), str(light)))}"
+                relights.append(entry if sigma is None else f"{entry}@{sigma}")
+        for name, path in (eval_cfg.get("extra_relights", {}) or {}).items():
+            # name -> envmap path, or name -> {path: ..., sigma: ...}
+            sigma = path.get("sigma", None) if hasattr(path, "get") else None
+            path = path.get("path") if hasattr(path, "get") else path
+            entry = f"{name}={_abs(repo_root, path)}"
+            relights.append(entry if sigma is None else f"{entry}@{sigma}")
+        return _join([
+            _env_prefix({
+                "CKPT": stage3_ckpt,
+                "OUT_ROOT": _abs(repo_root, eval_cfg.get("output_root", os.path.join(output_root, project, "eval"))),
+                "SCENE_TAG": eval_cfg.get("scene_tag", project),
+                "DATASET_KIND": "synthetic" if dataset_kind == "self" else dataset_kind,
+                "SCENE_DIR": scene_root,
+                "START": start,
+                "NUM_FRAMES": int(end) - int(start) + 1,
+                "RELIGHTS": " ".join(relights),
+                "SIGMA_NVS": eval_cfg.get("sigma_nvs", None),
+                "SIGMA_RELIGHT": eval_cfg.get("sigma_relight", None),
+                "SPP_RAYS": eval_cfg.get("eval_num_sample_rays", None),
+                "SEED": eval_cfg.get("seed", 1000),
+                "MAIN_RUN": render_run,
+                "DR_RUN": gen_render_run,
+                "DR_ROOT": cosmos_root,
+            }),
+            "bash scripts/eval/eval_1cam.sh",
         ])
 
     def _metric_base_args() -> str:
@@ -1142,14 +1264,12 @@ def _default_stage_commands(cfg) -> Dict[str, str]:
         ]),
         "inverse_prior_initial": _join([
             _env_prefix({
-                "DATA_ROOT": data_root,
-                "SCENE": scene_idx,
-                "CAM_IDS": cam_ids,
-                "NUM_TIMESTEPS": num_timesteps,
+                "SCENE_DIR": _scene_root(dataset_kind, data_root, scene_idx),
+                "START_FRAME": start,
                 "DR_ROOT": cosmos_root,
             }),
             dr_prior_run,
-            f"bash scripts/priors/run_dr_{dataset_kind}.sh",
+            "bash scripts/priors/run_dr_1cam.sh",
         ]),
         "light_prior": _join([
             _env_prefix({
@@ -1192,6 +1312,24 @@ def _default_stage_commands(cfg) -> Dict[str, str]:
         "gen_refine_intrinsics": _join([
             _env_prefix({
                 "CKPT": stage1a_ckpt,
+                "WORK_DIR": os.path.join(stage1a_dir, "gen_refine", "work"),
+                "OUT_DIR": refined_intrinsic_root,
+                "DATASET_KIND": dataset_kind,
+                "SCENE_DIR": _scene_root(dataset_kind, data_root, scene_idx) or "",
+                "START": start,
+                "NUM_FRAMES": int(end) - int(start) + 1,
+                "TEST_STRIDE": test_stride,
+                "SIGMA": gen_refine_sigma,
+                "SEED": gen_refine_seed,
+                "CAM": cam_ids.split(",")[0] if isinstance(cam_ids, str) else cam_ids,
+                "MAIN_PYTHON": gen_refine_render_python,
+                "DR_RUN": gen_refine_run,
+                "DR_ROOT": cosmos_root,
+            }),
+            "bash scripts/train/gen_refine_1cam.sh",
+        ]) if gen_refine_mode == "lossless" else _join([
+            _env_prefix({
+                "CKPT": stage1a_ckpt,
                 "POSTFIX": stage1a_render_postfix,
                 "START": render_start_timestep,
                 "NUM_FRAMES": render_num_timesteps,
@@ -1217,6 +1355,13 @@ def _default_stage_commands(cfg) -> Dict[str, str]:
                 "INVERSE_OUTPUT_ROOT": intrinsic_refine_root,
                 "EXPECTED_FRAMES": num_timesteps,
                 "STRENGTHS": gen_refine_strengths,
+                # The refined-intrinsic images are ffmpeg-extracted from video (no notion
+                # of the source dataset's absolute frame numbers) and are consumed as
+                # prior_dirs by train_stage1b, which indexes files by absolute scene frame
+                # number -- offset the extracted filenames to match. 1cam-only for now
+                # (run_sdedit_pipeline_1cam.sh/sdedit_pipeline_1cam.py); the 3cam sibling
+                # scripts have the same underlying bug but aren't wired up yet.
+                "START_FRAME_OFFSET": start,
             }),
             gen_refine_run,
             f"bash {sdedit_script} inverse",
@@ -1241,13 +1386,13 @@ def _default_stage_commands(cfg) -> Dict[str, str]:
             "tools/train.py",
             f"--config_file {_quote(config_file)}",
             "--config_overlay configs/stage/stage2_light.yaml",
-            f"--resume_from {_quote(stage1b_ckpt)}",
+            f"--resume_from {_quote(stage1a_ckpt if skip_gen_refine else stage1b_ckpt)}",
             f"--output_root {_quote(output_root)}",
             f"--project {_quote(project)}",
             "--run_name stage2_light",
             train_common_flags_str,
             light_opts,
-            refined_prior_opts,
+            initial_prior_opts if skip_gen_refine else refined_prior_opts,
             stage2_extra_opts,
             f"trainer.optim.num_iters={stage2_iters}",
         ]),
@@ -1262,13 +1407,14 @@ def _default_stage_commands(cfg) -> Dict[str, str]:
             "--run_name stage3_finetune",
             train_common_flags_str,
             light_opts,
-            refined_prior_opts,
+            initial_prior_opts if skip_gen_refine else refined_prior_opts,
             stage3_extra_opts,
             f"trainer.optim.num_iters={stage3_iters}",
         ]),
         "render": _chain([_render_target_command(target) for target in render_targets]),
         "gen_render": _chain([_gen_render_target_command(target) for target in render_targets]),
         "compute_metrics": _chain([command for target in render_targets for command in _metric_target_commands(target)]),
+        "evaluate": _evaluate_command(),
     }
 
 
@@ -1290,7 +1436,7 @@ def _default_stage_outputs(cfg) -> Dict[str, List[Dict[str, str]]]:
     repo_root = os.path.abspath(cfg.get("repo_root", os.getcwd()))
     output_root = _abs(repo_root, cfg.get("output_root", "work_dirs"))
     project = cfg.get("project", "brdfusion")
-    dataset = cfg.get("dataset", "self/brdfusion_1cam")
+    dataset = cfg.get("dataset", "self/synthetic_1cam")
     dataset_kind = str(dataset).split("/")[0]
     data_root = _abs(repo_root, cfg.get("data_root", None))
     scene_idx = cfg.get("scene_idx", None)
@@ -1301,12 +1447,7 @@ def _default_stage_outputs(cfg) -> Dict[str, List[Dict[str, str]]]:
     stage1b_dir = os.path.join(output_root, project, "stage1b")
     stage2_dir = os.path.join(output_root, project, "stage2_light")
     stage3_dir = os.path.join(output_root, project, "stage3_finetune")
-    refined_intrinsic_root = os.path.join(
-        stage1a_dir,
-        "intrinsic_refinement",
-        f"refined_intrinsic_w{gen_refine_tag}",
-        "images",
-    )
+    refined_root, refined_names = _refined_prior_layout(cfg, stage1a_dir, gen_refine_tag)
     render_targets = _enabled_render_targets(
         cfg,
         repo_root,
@@ -1341,8 +1482,8 @@ def _default_stage_outputs(cfg) -> Dict[str, List[Dict[str, str]]]:
     return {
         "train_stage1a": [file(os.path.join(stage1a_dir, "checkpoint_final.pth"), "stage1a checkpoint")],
         "gen_refine_intrinsics": [
-            nonempty_dir(os.path.join(refined_intrinsic_root, name), f"refined intrinsic {name} outputs")
-            for name in ["normal", "normalized_depth", "albedo", "roughness", "metallic"]
+            nonempty_dir(os.path.join(refined_root, name), f"refined intrinsic {name} outputs")
+            for name in refined_names
         ],
         "train_stage1b": [file(os.path.join(stage1b_dir, "checkpoint_final.pth"), "stage1b checkpoint")],
         "train_stage2_light": [file(os.path.join(stage2_dir, "checkpoint_final.pth"), "stage2 checkpoint")],
@@ -1357,7 +1498,7 @@ def _default_stage_prerequisites(cfg) -> Dict[str, List[Dict[str, str]]]:
     repo_root = os.path.abspath(cfg.get("repo_root", os.getcwd()))
     output_root = _abs(repo_root, cfg.get("output_root", "work_dirs"))
     project = cfg.get("project", "brdfusion")
-    dataset = cfg.get("dataset", "self/brdfusion_1cam")
+    dataset = cfg.get("dataset", "self/synthetic_1cam")
     dataset_kind = str(dataset).split("/")[0]
     data_root = _abs(repo_root, cfg.get("data_root", None))
     scene_idx = cfg.get("scene_idx", None)
@@ -1365,6 +1506,7 @@ def _default_stage_prerequisites(cfg) -> Dict[str, List[Dict[str, str]]]:
     gen_refine_strengths = cfg.get("gen_refine_strengths", "0.3")
     gen_render_strengths = cfg.get("gen_render_strengths", "0.5")
     stage1b_resume_from_stage1a = bool(cfg.get("stage1b_resume_from_stage1a", False))
+    skip_gen_refine = bool(cfg.get("skip_gen_refine", False))
     gen_refine_tag = _strength_tag(gen_refine_strengths)
     gen_render_tag = _strength_tag(gen_render_strengths)
 
@@ -1376,11 +1518,8 @@ def _default_stage_prerequisites(cfg) -> Dict[str, List[Dict[str, str]]]:
     stage1b_ckpt = os.path.join(stage1b_dir, "checkpoint_final.pth")
     stage2_ckpt = os.path.join(stage2_dir, "checkpoint_final.pth")
     stage3_ckpt = os.path.join(stage3_dir, "checkpoint_final.pth")
-    refined_intrinsic_root = os.path.join(stage1a_dir, "intrinsic_refinement", f"refined_intrinsic_w{gen_refine_tag}", "images")
-    refined_prior_dirs = [
-        os.path.join(refined_intrinsic_root, name)
-        for name in ["normal", "normalized_depth", "albedo", "roughness", "metallic"]
-    ]
+    refined_root, refined_names = _refined_prior_layout(cfg, stage1a_dir, gen_refine_tag)
+    refined_prior_dirs = [os.path.join(refined_root, name) for name in refined_names]
     render_targets = _enabled_render_targets(
         cfg,
         repo_root,
@@ -1391,7 +1530,7 @@ def _default_stage_prerequisites(cfg) -> Dict[str, List[Dict[str, str]]]:
         gen_render_tag,
     )
 
-    light_prior_path = _derive_light_prior_path(repo_root, dataset_kind, data_root, scene_idx, cfg.get("light_prior_path", None))
+    light_prior_path = (_derive_light_prior_path(repo_root, dataset_kind, data_root, scene_idx, cfg.get("light_prior_path", None)) if _as_bool(cfg.get("use_light_prior", True), True) else None)
 
     def file(path, desc):
         return {"kind": "file", "path": str(path), "description": desc}
@@ -1419,8 +1558,16 @@ def _default_stage_prerequisites(cfg) -> Dict[str, List[Dict[str, str]]]:
         "train_stage1a": [],
         "gen_refine_intrinsics": [file(stage1a_ckpt, "stage1a checkpoint")],
         "train_stage1b": ([file(stage1a_ckpt, "stage1a checkpoint")] if stage1b_resume_from_stage1a else []) + refined_reqs,
-        "train_stage2_light": [file(stage1b_ckpt, "stage1b checkpoint")] + refined_reqs + light_reqs,
-        "train_stage3_finetune": [file(stage2_ckpt, "stage2 checkpoint")] + refined_reqs + light_reqs,
+        "train_stage2_light": (
+            [file(stage1a_ckpt, "stage1a checkpoint")] + light_reqs
+            if skip_gen_refine
+            else [file(stage1b_ckpt, "stage1b checkpoint")] + refined_reqs + light_reqs
+        ),
+        "train_stage3_finetune": (
+            [file(stage2_ckpt, "stage2 checkpoint")] + light_reqs
+            if skip_gen_refine
+            else [file(stage2_ckpt, "stage2 checkpoint")] + refined_reqs + light_reqs
+        ),
         "render": [file(stage3_ckpt, "stage3 checkpoint")] + relight_reqs,
         "gen_render": render_output_reqs,
         "compute_metrics": metric_reqs,
@@ -1431,7 +1578,7 @@ def _derived_paths(cfg: Dict[str, object]) -> Dict[str, object]:
     repo_root = os.path.abspath(cfg.get("repo_root", os.getcwd()))
     output_root = _abs(repo_root, cfg.get("output_root", "work_dirs"))
     project = cfg.get("project", "brdfusion")
-    dataset = cfg.get("dataset", "self/brdfusion_1cam")
+    dataset = cfg.get("dataset", "self/synthetic_1cam")
     dataset_kind = str(dataset).split("/")[0]
     data_root = _abs(repo_root, cfg.get("data_root", None))
     scene_idx = cfg.get("scene_idx", None)
@@ -1442,7 +1589,7 @@ def _derived_paths(cfg: Dict[str, object]) -> Dict[str, object]:
     stage1b_dir = os.path.join(output_root, project, "stage1b")
     stage2_dir = os.path.join(output_root, project, "stage2_light")
     stage3_dir = os.path.join(output_root, project, "stage3_finetune")
-    refined_root = os.path.join(stage1a_dir, "intrinsic_refinement", f"refined_intrinsic_w{gen_refine_tag}", "images")
+    refined_root, _ = _refined_prior_layout(cfg, stage1a_dir, gen_refine_tag)
     scene_root = _scene_root(dataset_kind, data_root, scene_idx)
     targets = _enabled_render_targets(cfg, repo_root, dataset_kind, data_root, scene_idx, stage3_dir, gen_render_tag)
     initial_postfix = str(cfg.get("init_dr_postfix", "") or "")
@@ -1456,16 +1603,26 @@ def _derived_paths(cfg: Dict[str, object]) -> Dict[str, object]:
             "mono_depth": os.path.join(scene_root, "diffusion_renderer_depth" + initial_postfix),
         }
     return {
-        "light_prior_path": _derive_light_prior_path(repo_root, dataset_kind, data_root, scene_idx, cfg.get("light_prior_path", None)),
+        "light_prior_path": (_derive_light_prior_path(repo_root, dataset_kind, data_root, scene_idx, cfg.get("light_prior_path", None)) if _as_bool(cfg.get("use_light_prior", True), True) else None),
         "scene_root": scene_root,
         "initial_prior_dirs": initial_prior_dirs,
-        "refined_prior_dirs": {
-            "normal": os.path.join(refined_root, "normal"),
-            "mono_depth": os.path.join(refined_root, "normalized_depth"),
-            "albedo": os.path.join(refined_root, "albedo"),
-            "roughness": os.path.join(refined_root, "roughness"),
-            "metallic": os.path.join(refined_root, "metallic"),
-        },
+        "refined_prior_dirs": (
+            {
+                "normal": initial_prior_dirs.get("normal"),
+                "mono_depth": initial_prior_dirs.get("mono_depth"),
+                "albedo": os.path.join(refined_root, "albedo"),
+                "roughness": os.path.join(refined_root, "roughness"),
+                "metallic": os.path.join(refined_root, "metallic"),
+            }
+            if str(cfg.get("gen_refine_mode", "lossless")) == "lossless"
+            else {
+                "normal": os.path.join(refined_root, "normal"),
+                "mono_depth": os.path.join(refined_root, "normalized_depth"),
+                "albedo": os.path.join(refined_root, "albedo"),
+                "roughness": os.path.join(refined_root, "roughness"),
+                "metallic": os.path.join(refined_root, "metallic"),
+            }
+        ),
         "checkpoints": {
             "stage1a": os.path.join(stage1a_dir, "checkpoint_final.pth"),
             "stage1b": os.path.join(stage1b_dir, "checkpoint_final.pth"),
@@ -1561,8 +1718,11 @@ def build_manifest(args) -> Dict[str, object]:
     selected = (
         _explicit_stages(stages, args.stage, commands)
         if args.stage
-        else _selected_stages(stages, args.start_stage, args.stop_stage, commands)
+        else _selected_stages(stages, args.start_stage or stages[0], args.stop_stage or stages[-1], commands)
     )
+    if cfg.get("skip_gen_refine", False):
+        _SKIPPED_GEN_REFINE_STAGES = {"gen_refine_intrinsics", "train_stage1b"}
+        selected = [s for s in selected if s not in _SKIPPED_GEN_REFINE_STAGES]
     preset_path = metadata["static_preset"]["path"]
     return {
         "created_at": time.strftime("%Y-%m-%d_%H-%M-%S", time.localtime()),
@@ -1616,8 +1776,9 @@ def main() -> None:
     parser = argparse.ArgumentParser("Run the BRDFusion staged pipeline.")
     parser.add_argument("--pipeline_config", default=None, help="Static preset YAML. Optional when --dataset and --cams are provided.")
     parser.add_argument("--env_config", default=None, help="Environment config YAML. Defaults to BRDFUSION_ENV_CONFIG or configs/env.yaml.")
-    parser.add_argument("--dataset", choices=["self", "waymo"], default=None, help="Dataset family for dynamic preset selection.")
-    parser.add_argument("--cams", type=int, choices=[1, 3], default=None, help="Camera preset for dynamic preset selection.")
+    parser.add_argument("--dataset", choices=["synthetic", "waymo"], default=None, help="Dataset family for dynamic preset selection.")
+    parser.add_argument("--cams", type=int, choices=[1], default=None, help="Camera preset (the released setting is one camera).")
+    parser.add_argument("--scene_name", default=None, help="Synthetic scene, e.g. synthetic_s1 (data under data/synthetic/<scene_name>/<light>/).")
     parser.add_argument("--path_id", default=None, help="Self path id, e.g. 1 for path1_fixed_tree_gamma_full.")
     parser.add_argument("--scene_idx", default=None, help="Waymo scene index, or self scene name override.")
     parser.add_argument("--data_root", default=None, help="Override derived final data root/path root.")
@@ -1627,6 +1788,8 @@ def main() -> None:
     parser.add_argument("--num_frames", type=int, default=None, help="Number of frames. Default: 51.")
     parser.add_argument("--end_timestep", type=int, default=None, help="Inclusive end timestep. Overrides --num_frames if set.")
     parser.add_argument("--test_image_stride", type=int, default=None, help="Evaluation test stride. Default: 10.")
+    parser.add_argument("--init_dr_postfix", default=None, help="Suffix on the initial DiffusionRenderer prior folders read by stage1a and gen_refine, e.g. '_f0_50' -> diffusion_renderer_depth_f0_50. Default: '' (the base folders).")
+    parser.add_argument("--render_extra_opts", default=None, help="Extra hydra-style config overrides appended to the render stage command, e.g. 'trainer.tracer.skip_delta=0.3'. Space-separate multiple overrides.")
     parser.add_argument("--relight_scene_idx", default=None, help="Self relight scene name. Default: <scene_idx>_rot90.")
     parser.add_argument("--relight_tag", default=None, help="Relight output tag. Default: relight_<envmap-stem>.")
     parser.add_argument("--relight_envmap_path", default=None, help="Explicit relight envmap path. Required for Waymo relight target.")
@@ -1637,13 +1800,16 @@ def main() -> None:
     parser.add_argument("--view_source", choices=["main", "external"], default=None, help="Compatibility selector. external maps to shifted_recon unless --render_target is set.")
     parser.add_argument("--render_target", action="append", default=[], choices=RENDER_TARGET_NAMES + ["all"], help="Enabled render target. Repeat for multiple targets. Default comes from preset.")
     parser.add_argument("--output_dir", default=None, help="Directory for pipeline_manifest.json.")
-    parser.add_argument("--start_stage", default=DEFAULT_STAGES[0], help="First stage for range execution.")
-    parser.add_argument("--stop_stage", default=DEFAULT_STAGES[-1], help="Last stage for range execution.")
+    parser.add_argument("--start_stage", default=None, help="First stage for range execution (default: first stage of the preset).")
+    parser.add_argument("--stop_stage", default=None, help="Last stage for range execution (default: last stage of the preset).")
     parser.add_argument("--stage", action="append", default=[], help="Run one explicit stage or group. Repeat to run multiple stages in the requested order. Groups: train, render, gen_render, compute_metrics.")
     parser.add_argument("--stage_env", action="append", default=[], help="Override stage env: stage=env or stage.role=env. Roles include main and diffusion_renderer.")
     parser.add_argument("--check_prereqs", action="store_true", help="Check selected stage prerequisites during --dry_run.")
     parser.add_argument("--skip_prereq_check", action="store_true", help="Skip prerequisite checks when executing.")
     parser.add_argument("--rerun_existing", action="store_true", help="Re-run selected stages even if their completion outputs already exist.")
+    parser.add_argument("--gen_refine_strengths", default=None, help="Override gen_refine_strengths from the pipeline YAML (e.g. '0.1').")
+    parser.add_argument("--gen_render_strengths", default=None, help="Override gen_render_strengths from the pipeline YAML (e.g. '0.5').")
+    parser.add_argument("--skip_gen_refine", action="store_true", help="Skip gen_refine_intrinsics + train_stage1b; Stage 2 resumes from stage1a with initial priors.")
     parser.add_argument("--dry_run", action="store_true", help="Only write the manifest and print selected commands.")
     parser.add_argument("--execute", action="store_true", help="Compatibility flag; execution is now the default.")
     args = parser.parse_args()

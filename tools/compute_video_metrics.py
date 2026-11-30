@@ -108,8 +108,14 @@ def _compute_masked_lpips(lpips_fn, pred_bchw: torch.Tensor, gt_bchw: torch.Tens
     return raw * (num_total / num_masked)
 
 
+_GAMMA_CURVE = "power"  # set from cfg.trainer.render.gamma_curve in main()
+
+
 def _srgb_to_linear(x: torch.Tensor, gamma: float = 2.2) -> torch.Tensor:
-    return x.clamp(0.0, 1.0) ** gamma
+    x = x.clamp(0.0, 1.0)
+    if _GAMMA_CURVE == "srgb":
+        return torch.where(x <= 0.04045, x / 12.92, ((x.clamp_min(0.04045) + 0.055) / 1.055) ** 2.4)
+    return x ** gamma
 
 
 def _aggregate_values(values: List[float], name: str) -> Dict[str, float]:
@@ -200,6 +206,36 @@ def _ensure_parent_dir(path: str) -> None:
         os.makedirs(parent, exist_ok=True)
 
 
+def _resolve_gt_crop_box(h: int, w: int, frac: Optional[List[float]], aspect: Optional[List[int]]) -> Optional[Tuple[int, int, int, int]]:
+    """(y0, x0, ch, cw) in loaded-GT pixels, or None. `frac` (fractions of GT H/W) wins over a centered crop to `aspect` (H W)."""
+    if frac is not None:
+        fy0, fx0, fh, fw = (float(v) for v in frac)
+        y0, x0, ch, cw = int(round(fy0 * h)), int(round(fx0 * w)), int(round(fh * h)), int(round(fw * w))
+    elif aspect is not None:
+        ah, aw = (int(v) for v in aspect)
+        if h * aw > w * ah:  # GT taller than target aspect: crop rows
+            ch, cw = int(round(w * ah / aw)), w
+        else:
+            ch, cw = h, int(round(h * aw / ah))
+        y0, x0 = (h - ch) // 2, (w - cw) // 2
+    else:
+        return None
+    assert 0 <= y0 and 0 <= x0 and y0 + ch <= h and x0 + cw <= w, f"GT crop {(y0, x0, ch, cw)} outside GT {(h, w)}"
+    return y0, x0, ch, cw
+
+
+def _crop_image_infos(image_infos: Dict, hw: Tuple[int, int], crop: Tuple[int, int, int, int]) -> Dict:
+    # Crop every per-pixel GT map (rgb, relit, masks, intrinsics) so predictions made on a cropped view
+    # (e.g. Gen3C's 704x1280 aspect-keeping crop) are scored against the same region.
+    y0, x0, ch, cw = crop
+    out = {}
+    for k, v in image_infos.items():
+        if torch.is_tensor(v) and v.dim() >= 2 and tuple(v.shape[:2]) == tuple(hw):
+            v = v[y0:y0 + ch, x0:x0 + cw]
+        out[k] = v
+    return out
+
+
 def main() -> None:
     parser = argparse.ArgumentParser("Compute image/relighting/intrinsic metrics from rendered camera videos.")
     parser.add_argument("--config_file", type=str, required=True)
@@ -232,13 +268,15 @@ def main() -> None:
     parser.add_argument("--relight_output_json", type=str, default=None)
     parser.add_argument("--intrinsic_output_json", type=str, default=None)
     parser.add_argument("--rou_met_srgb", action="store_true", help="Whether to apply sRGB->linear conversion for roughness/metallic videos before computing metrics.")
-    parser.add_argument("--dataset", type=str, default=None, help="Optional dataset override, e.g. self/brdfusion_3cams")
+    parser.add_argument("--dataset", type=str, default=None, help="Optional dataset override, e.g. self/synthetic_1cam")
     parser.add_argument("--dataset_source", type=str, default=None, choices=["primary", "external"], help="For self dataset, choose GT source branch")
     parser.add_argument("--color_correction", action="store_true", help="Apply per-image per-channel affine color correction (LSQ scale+bias) to predictions before computing metrics.")
     parser.add_argument("--paste_gt_sky_for_image", action="store_true", help="For image RGB metrics, replace predicted sky pixels with GT RGB using the dataset sky mask before computing metrics.")
     parser.add_argument("--ground_only_relight", action="store_true", help="Compute relight RGB metrics on non-sky pixels only.")
     parser.add_argument("--paste_gt_sky_for_relight", action="store_true", help="For relight RGB metrics, replace predicted sky pixels with GT relighted RGB using gt_sky_masks.")
     parser.add_argument("--cam_ids", type=int, nargs="+", default=None, help="Optional camera ids to evaluate. Default: all dataset cameras.")
+    parser.add_argument("--gt_crop_frac", type=float, nargs=4, default=None, metavar=("Y0", "X0", "H", "W"), help="Crop all GT maps to this box, as fractions of GT height/width (resolution independent), before scoring; predictions are resized to the crop.")
+    parser.add_argument("--gt_center_crop_aspect", type=int, nargs=2, default=None, metavar=("H", "W"), help="Center-crop all GT maps to this aspect ratio (e.g. 704 1280 for Gen3C) before scoring. Ignored if --gt_crop_frac is set.")
     parser.add_argument("opts", nargs=argparse.REMAINDER, default=None, help="Extra OmegaConf overrides")
     args = parser.parse_args()
 
@@ -275,6 +313,9 @@ def main() -> None:
         dataset_override=args.dataset,
         overlays=args.config_overlay,
     )
+    global _GAMMA_CURVE
+    _GAMMA_CURVE = str(cfg.get("trainer", {}).get("render", {}).get("gamma_curve", "power"))
+    logger.info("Albedo decode curve: %s", _GAMMA_CURVE)
     cfg.data.start_timestep = int(args.start_timestep)
     cfg.data.end_timestep = int(args.end_timestep)
     if args.dataset_source is not None:
@@ -392,6 +433,10 @@ def main() -> None:
         for cam_id in eval_cam_ids:
             global_idx = t_local * num_cams + cam_id
             image_infos, _ = dataset.full_image_set.get_image(global_idx, camera_downscale=1.0)
+            full_hw = tuple(image_infos["pixels"].shape[:2])
+            gt_crop = _resolve_gt_crop_box(*full_hw, args.gt_crop_frac, args.gt_center_crop_aspect)
+            if gt_crop is not None:
+                image_infos = _crop_image_infos(image_infos, full_hw, gt_crop)
             gt_rgb = image_infos["pixels"].to(device=device, dtype=torch.float32).clamp(0.0, 1.0)  # [H,W,3]
             h, w = gt_rgb.shape[0], gt_rgb.shape[1]
             gt_rgb_bchw = gt_rgb.permute(2, 0, 1).unsqueeze(0)

@@ -242,24 +242,11 @@ def parse_arguments() -> argparse.Namespace:
 
 ENV_LIGHT_PATH_LIST = [
     ## default HDRIs
-    # "asset/examples/hdri_examples/sunny_vondelpark_2k.hdr",
-    # "asset/examples/hdri_examples/pink_sunrise_2k.hdr",
-    # "asset/examples/hdri_examples/street_lamp_2k.hdr",
-    # "asset/examples/hdri_examples/rosendal_plains_1_2k.hdr",
-    # "asset/examples/hdri_examples/passendorf_snow_4k.hdr",
-    # "/project2/yi-ray/BRDFusion/third_party/cosmos1-diffusion-renderer/drivestudio_exp/114/envmap_0.hdr",
-    # "/project2/yi-ray/BRDFusion/third_party/cosmos1-diffusion-renderer/drivestudio_exp/3/envmap_0.hdr",
-    # "/project2/yi-ray/BRDFusion/114_envmap_median.exr",
-    # "/project2/yi-ray/BRDFusion/003_envmap_median.exr",
-    "/project2/yi-ray/BRDFusion/outputs/waymo_1cam_3_old/drivestudio/waymo_1cam_3_stage3_old/videos_stage3_eval/envmap.hdr",
-    "/project2/yi-ray/BRDFusion/data/self/path1_fixed_tree_gamma_full/qwantani_moon_noon_puresky_4k/qwantani_moon_noon_puresky_4k.exr",
     "asset/examples/hdri_examples/sunny_vondelpark_2k.hdr",
+    "asset/examples/hdri_examples/pink_sunrise_2k.hdr",
+    "asset/examples/hdri_examples/street_lamp_2k.hdr",
+    "asset/examples/hdri_examples/rosendal_plains_1_2k.hdr",
     "asset/examples/hdri_examples/passendorf_snow_4k.hdr",
-    "/project2/yi-ray/BRDFusion/outputs/waymo_1cam_3/drivestudio/pbr_refinement/raw_render/envmap_0.hdr",
-    # "/project2/yi-ray/BRDFusion/third_party/DiffusionLight-Turbo/example_output/avg/average_video1.exr",
-    # "/project2/yi-ray/BRDFusion/third_party/DiffusionLight-Turbo/example_output/avg/average_video2.exr",
-    # "/project2/yi-ray/BRDFusion/third_party/DiffusionLight-Turbo/example_output/avg/average_video3.exr",
-    # "/project2/yi-ray/BRDFusion/third_party/DiffusionLight-Turbo/example_output/avg/average_video4.exr",
 ]
 
 

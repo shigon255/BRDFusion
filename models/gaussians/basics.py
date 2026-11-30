@@ -71,19 +71,30 @@ def interpolate_quats(q1, q2, fraction=0.5):
     dot = torch.clamp(dot, -1, 1)
     
     neg_mask = dot < 0
+    q2 = q2.clone()
     q2[neg_mask] = -q2[neg_mask]
     dot[neg_mask] = -dot[neg_mask]
     
     similar_mask = dot > 0.9995
     q_interp_similar = q1 + fraction * (q2 - q1)
 
-    theta_0 = torch.acos(dot)
+    # For rows with dot ~ 1 (near-identical quaternions, e.g. a joint/instance not
+    # rotating between consecutive frames), acos/sin below are numerically singular:
+    # theta_0 ~ 0 makes sin_theta_0 ~ 0 (division by ~0) and d(acos)/d(dot) -> inf.
+    # Those rows are discarded in favor of q_interp_similar below, but their forward
+    # value being masked out does NOT stop autograd from computing a NaN/Inf local
+    # gradient through acos/division at those rows; multiplying that by the (zero)
+    # upstream gradient from the masked-out selection still yields NaN (0 * inf = nan).
+    # Substitute a safe dot value there so the singular ops never see dot ~ 1.
+    safe_dot = torch.where(similar_mask, torch.full_like(dot, 0.9995), dot)
+
+    theta_0 = torch.acos(safe_dot)
     theta = theta_0 * fraction
-    
+
     sin_theta = torch.sin(theta)
     sin_theta_0 = torch.sin(theta_0)
-    
-    s1 = torch.cos(theta) - dot * sin_theta / sin_theta_0
+
+    s1 = torch.cos(theta) - safe_dot * sin_theta / sin_theta_0
     s2 = sin_theta / sin_theta_0
     
     q_interp = (s1[..., None] * q1) + (s2[..., None] * q2)
@@ -259,7 +270,7 @@ def remove_from_optim(optimizer, deleted_mask, param_dict):
                 optimizer.state[new_params[0]] = param_state
     except Exception as e:
         print(e)
-        import pdb; pdb.set_trace()
+        raise RuntimeError("models/gaussians/basics.py:262: stopped (was a live pdb; a detached job would hang silently)")
 
 def dup_in_optim(optimizer, dup_mask, param_dict, n=2):
     """adds the parameters to the optimizer"""
@@ -292,7 +303,7 @@ def dup_in_optim(optimizer, dup_mask, param_dict, n=2):
                 del old_params
     except Exception as e:
         print(e)
-        import pdb; pdb.set_trace()
+        raise RuntimeError("models/gaussians/basics.py:295: stopped (was a live pdb; a detached job would hang silently)")
 
 def k_nearest_sklearn(x: torch.Tensor, k: int):
     """

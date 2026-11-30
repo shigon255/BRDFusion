@@ -42,6 +42,12 @@ def setup(args):
         overlays=args.config_overlay,
     )
     assert "data" in cfg, "Please specify dataset in config or data in config"
+    # CamPose: off for synthetic data (configs/datasets/self/*.yaml), on for Waymo (configs/omnire.yaml)
+    campose_base = OmegaConf.load(args.config_file).get("model", {}).get("CamPose", None)
+    if cfg.data.dataset == "self" and cfg.model.get("CamPose", None) is not None and not args.allow_campose_synthetic:
+        raise ValueError("CamPose is on for a synthetic dataset; pass --allow_campose_synthetic if this is intended")
+    if cfg.data.dataset == "self" and args.allow_campose_synthetic and cfg.model.get("CamPose", None) is None:
+        cfg.model.CamPose = campose_base
     log_dir = os.path.join(args.output_root, args.project, args.run_name)
     
     # update config and create log dir
@@ -189,7 +195,9 @@ def main(args):
     # Filter the envmap to remove ground if specified
     if args.filter_ground_envmap:
         logger.info("Filtering envmap to remove ground...")
-        for timestep in range(cfg.data.start_timestep, cfg.data.end_timestep + 1):
+        # timestep indexes the loaded dataset (relative, 0-based), like the envmap
+        # calibration above, not the absolute scene frame number.
+        for timestep in range(0, cfg.data.end_timestep - cfg.data.start_timestep + 1):
             for index in range(dataset.pixel_source.num_cams):
                 image_infos, _ = dataset.full_image_set.get_image(
                     idx=timestep * dataset.pixel_source.num_cams + index,
@@ -342,6 +350,16 @@ def main(args):
         trainer.set_train()
         logger.info("Finished ray error cache bootstrap.")
 
+    # optional fixed per-pixel sampling weights (e.g. shadow-guided), used in place of the EMA ray-error cache
+    # (default off): tracer.pixel_weight_path = .npy of shape (num_imgs, H, W); requires tracer.use_ray_error_cache
+    pixel_weight_path = trainer.tracer_cfg.get("pixel_weight_path", None) if trainer.tracer_cfg is not None else None
+    if pixel_weight_path and getattr(trainer, "use_pbr", False) and trainer.tracer_cfg.get("use_ray_error_cache", False):
+        pixel_weights = torch.from_numpy(np.load(pixel_weight_path)).float().to(dataset.pixel_source.device)
+        assert pixel_weights.shape[0] == dataset.pixel_source.num_imgs, \
+            f"{pixel_weight_path}: {pixel_weights.shape[0]} maps for {dataset.pixel_source.num_imgs} images"
+        dataset.pixel_source.ray_error_maps = pixel_weights
+        logger.info(f"Using fixed pixel sampling weights from {pixel_weight_path} {tuple(pixel_weights.shape)}")
+
     for step in metric_logger.log_every(all_iters, cfg.logging.print_freq):
         #----------------------------------------------------------------------------
         #----------------------------     Validate     ------------------------------
@@ -354,8 +372,11 @@ def main(args):
                 # fix the validation timestep to the first timestep
                 vis_timestep = 0
             elif args.vis_frame_mode == "middle":
-                # fix the validation timestep to the middle of all timesteps
-                vis_timestep = cfg.data.start_timestep + (cfg.data.end_timestep - cfg.data.start_timestep) // 2
+                # fix the validation timestep to the middle of all timesteps.
+                # vis_timestep indexes the loaded dataset (relative, 0-based), matching
+                # "first" (0) and the digit/linspace branches below, NOT the absolute
+                # scene frame number.
+                vis_timestep = (cfg.data.end_timestep - cfg.data.start_timestep) // 2
             elif args.vis_frame_mode is not None and args.vis_frame_mode.isdigit():
                 # fix the validation timestep to the specified one
                 vis_timestep = int(args.vis_frame_mode)
@@ -597,6 +618,7 @@ def main(args):
             getattr(trainer, "use_pbr", False)
             and trainer.tracer_cfg is not None
             and trainer.tracer_cfg.get("use_ray_error_cache", False)
+            and not trainer.tracer_cfg.get("pixel_weight_path", None)  # fixed weights are not updated
         ):
             with step_timer.time_block("update_ray_error_cache"):
                 dataset.pixel_source.update_ray_error_map(
@@ -623,10 +645,10 @@ def main(args):
         # check nan or inf
         for k, v in loss_dict.items():
             if torch.isnan(v).any():
-                import pdb; pdb.set_trace()
+                raise RuntimeError("tools/train.py:657: stopped (was a live pdb; a detached job would hang silently)")
                 raise ValueError(f"NaN detected in loss {k} at step {step}")
             if torch.isinf(v).any():
-                import pdb; pdb.set_trace()
+                raise RuntimeError("tools/train.py:660: stopped (was a live pdb; a detached job would hang silently)")
                 raise ValueError(f"Inf detected in loss {k} at step {step}")
         with step_timer.time_block("backward"):
             trainer.backward(loss_dict)
@@ -741,6 +763,7 @@ if __name__ == "__main__":
     
     # wandb logging part
     parser.add_argument("--enable_wandb", action="store_true", help="enable wandb logging")
+    parser.add_argument("--allow_campose_synthetic", action="store_true", help="train a synthetic (self) dataset with CamPose on; off by default, exact poses")
     parser.add_argument("--enable_timing", action="store_true", help="enable per-op timing logs")
     parser.add_argument("--entity", default="shigon", type=str, help="wandb entity name")
     parser.add_argument("--project", default="drivestudio", type=str, help="wandb project name, also used to enhance log_dir")

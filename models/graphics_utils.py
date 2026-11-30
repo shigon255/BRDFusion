@@ -52,6 +52,12 @@ def soft_clip(x, tau=0.9):
     )
     return clipped
 
+def hard_clip_st(x):
+    """
+    straight-through hard clip: forward min(x, 1) (as Blender's Standard view), backward dy/dx = 1 everywhere
+    """
+    return x + (x.clamp(max=1.0) - x).detach()
+
 def find_closest_factors(n):
     best = (1, n)
     min_diff = n
@@ -988,7 +994,7 @@ def brdf_GGX(normals, viewdirs, lightdirs, roughness, fresnel=0.04,
 
     if torch.isnan(spec).any() or torch.isinf(spec).any():
         print("GGX BRDF: NaN or Inf detected. Check inputs.")
-        import pdb; pdb.set_trace()
+        raise RuntimeError("models/graphics_utils.py:997: stopped (was a live pdb; a detached job would hang silently)")
 
     # # Clamp directions below surface to 0. Seems to be unnecessary
     # spec = spec.masked_fill(NoL < 1e-4, 0.0)

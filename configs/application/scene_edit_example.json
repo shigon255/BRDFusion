@@ -1,7 +1,7 @@
 {
   "items": [
     {
-      "asset_path": "/project2/yi-ray/BRDFusion/work_dirs/waymo_1cam_22/stage3_assets/RigidNodes/RigidNodes_0002.pth",
+      "asset_path": "work_dirs/waymo_1cam_22/stage3_assets/RigidNodes/RigidNodes_0002.pth",
       "anchor_timestep": 40,
       "anchor_cam_id": 0,
       "forward_m": 10.0,
@@ -14,7 +14,7 @@
       "scale": 1.0
     },
     {
-      "asset_path": "/project2/yi-ray/BRDFusion/work_dirs/waymo_1cam_621/stage3_assets/SMPLNodes/SMPLNodes_0006.pth",
+      "asset_path": "work_dirs/waymo_1cam_621/stage3_assets/SMPLNodes/SMPLNodes_0006.pth",
       "anchor_timestep": 40,
       "anchor_cam_id": 0,
       "right_m": -4.6,

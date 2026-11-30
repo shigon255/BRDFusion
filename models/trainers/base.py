@@ -1,6 +1,7 @@
 from typing import Dict, List, Tuple
 from omegaconf import OmegaConf
 import os
+import copy
 import time
 import logging
 
@@ -45,6 +46,9 @@ def lr_scheduler_fn(
         lr_final = cfg.lr_final
 
     def func(step):
+        # optional step drop (default off): lr_init until global step drop_step, then lr_final
+        if cfg.get("drop_step", None) is not None:
+            return 0. if step < cfg.opt_after else (lr_init if step < cfg.drop_step else lr_final)
         step = step - cfg.opt_after
         if step < 0:
             return 0.
@@ -113,7 +117,7 @@ class BasicTrainer(nn.Module):
         # init models
         self.models = {}
         self.misc_classes_keys = [
-            'Sky', 'Affine', 'CamPose', 'CamPosePerturb'
+            'Sky', 'Affine', 'CamPose', 'CamPosePerturb', 'AlbedoGain'
         ]
         self.gaussian_classes = {}
         self._init_models()
@@ -254,6 +258,7 @@ class BasicTrainer(nn.Module):
                     "lr_pre_warmup": raw_optim_cfg.get('lr_pre_warmup', 1.0e-8),
                     "lr_final": raw_optim_cfg.get('lr_final', None),
                     "ramp": raw_optim_cfg.get('ramp', "cosine"),
+                    "drop_step": raw_optim_cfg.get('drop_step', None),
                 })
                 # scale the learning rate according to the scene scale
                 sched_cfg.lr_pre_warmup = sched_cfg.lr_pre_warmup * lr_scale_factor
@@ -303,6 +308,7 @@ class BasicTrainer(nn.Module):
                 loss_type=depth_loss_cfg.loss_type,
                 normalize=depth_loss_cfg.normalize,
                 use_inverse_depth=depth_loss_cfg.inverse_depth,
+                upper_bound=depth_loss_cfg.get("upper_bound", 80),  # GT/lidar depth beyond this is ignored
             )
         self.depth_loss_fn = depth_loss_fn
         
@@ -438,11 +444,16 @@ class BasicTrainer(nn.Module):
 
         radii = time_cuda("radii", lambda: self.info["radii"])
         
-        if self.render_cfg.absgrad:
+        if not self.info["means2d"].requires_grad:
+            # frozen geometry without CamPose: no screen-space grads to accumulate
+            grads = torch.zeros_like(self.info["means2d"])
+        elif self.render_cfg.absgrad:
             grads = time_cuda("grads_abs", lambda: self.info["means2d"].absgrad.clone())
         else:
             grads = time_cuda("grads", lambda: self.info["means2d"].grad.clone())
         
+        if self.render_cfg.get("eval3d", False):  # shadow raster pass got λ x the upstream gradient (render_gaussians)
+            grads = grads / self.render_cfg.get("eval3d_shadow_lambda", 1e-3)
         def scale_grads():
             grads[..., 0] *= self.info["width"] / 2.0 * self.render_cfg.batch_size
             grads[..., 1] *= self.info["height"] / 2.0 * self.render_cfg.batch_size
@@ -654,6 +665,15 @@ class BasicTrainer(nn.Module):
         el = PlyElement.describe(elements, 'vertex')
         PlyData([el]).write(save_path)
     
+    @staticmethod
+    def _decayed_w(cfg, step):
+        # loss weight with the optional linear decay used by albedo / roughness / metallic (decay_start_step,
+        # decay_end_step, w_final); plain cfg.w when the keys are absent
+        w = cfg.w; ds, de, wf = cfg.get("decay_start_step", None), cfg.get("decay_end_step", None), cfg.get("w_final", None)
+        if ds is not None and de is not None and wf is not None and step >= ds:
+            w = wf if step >= de else w + (wf - w) * (step - ds) / (de - ds)
+        return w
+
     @torch.no_grad()
     def build_acc(self, gaussians, rebuild=True):
         # Note: gaussians need to be activated
@@ -663,6 +683,35 @@ class BasicTrainer(nn.Module):
         else:
             self.tracer.build_acc_dataclass(gaussians, rebuild=rebuild)
     
+
+    def raytrace_features(self, gs, opacities, features, cam, H, W, detach_geometry=False):
+        """3DGRT render of per-Gaussian features (N, D) for render.raytrace: returns (H, W, D + 1) with expected camera-z
+        depth as the last channel (as gsplat "RGB+ED") and alpha (H, W, 1). The tracer only integrates 3-channel SH
+        radiance max(sh + 0.5, 0), so features go through degree-0 SH in chunks of 3, offset by +1 and halved to stay
+        positive (values >= -1), and are decoded from the premultiplied sums as 2 * out - alpha. detach_geometry: the
+        tracer sees detached means / quats / scales / opacities, so only the features receive gradients."""
+        C0 = 0.28209479177387814
+        dev = features.device
+        ys, xs = torch.meshgrid(torch.arange(H, device=dev, dtype=torch.float32) + 0.5, torch.arange(W, device=dev, dtype=torch.float32) + 0.5, indexing="ij")
+        K = cam.Ks.float(); dirs_c = torch.stack([(xs - K[0, 2]) / K[0, 0], (ys - K[1, 2]) / K[1, 1], torch.ones_like(xs)], -1)
+        cosz = 1.0 / dirs_c.norm(dim=-1)  # camera-z per unit distance along the ray
+        c2w = cam.camtoworlds.float(); dirs_w = torch.nn.functional.normalize(dirs_c @ c2w[:3, :3].T, dim=-1)
+        batch = Batch(T_to_world=torch.eye(4, device=dev)[None], rays_ori=c2w[:3, 3].expand(1, H, W, 3).contiguous(), rays_dir=dirs_w[None].contiguous())
+        g = copy.copy(gs); g._opacities = opacities[:, None]; g._features_rest = torch.zeros(features.shape[0], 15, 3, device=dev)
+        if detach_geometry:  # gradients reach only the traced features (render.raytrace_material_only)
+            g._opacities = g._opacities.detach(); g._means = gs.means.detach(); g._quats = gs.quats.detach(); g._scales = gs.scales.detach()
+        g.detach_keys = [k for k in gs.detach_keys if k not in ("features_dc", "features_rest")]
+        self.build_acc(g, rebuild=True)
+        outs, alpha, dist = [], None, None
+        for i in range(0, features.shape[1], 3):
+            f = features[:, i:i + 3]; n = f.shape[1]
+            if n < 3: f = torch.cat([f, torch.zeros(f.shape[0], 3 - n, device=dev)], 1)
+            g._features_dc = ((f + 1) * 0.5 - 0.5) / C0
+            r = self.tracer.render_dataclass(gaussians=g, gpu_batch=batch, train=self.training)
+            if alpha is None: alpha, dist = r["pred_opacity"][0], r["pred_dist"][0]
+            outs.append((2 * r["pred_rgb"][0] - alpha)[..., :n])
+        depth = dist * cosz[..., None] / alpha.clamp_min(1e-6)
+        return torch.cat(outs + [depth], -1), alpha
 
     def render_gaussians(
         self,
@@ -726,6 +775,52 @@ class BasicTrainer(nn.Module):
                     # distloss=True, # this only supported by modified version of gsplat. We don't use it.
                     **kwargs,
                 )
+                # render.eval3d (default off): the image is rendered with gsplat 3DGUT (unscented-transform projection +
+                # Gaussian response evaluated in 3D along each pixel ray), which removes the per-camera EWA projection
+                # error that lets co-visible views of one surface get different materials. 3DGUT gives no screen-space
+                # gradient, so the classic pass above is kept as a shadow: out = eval3d + λ (raster - raster.detach())
+                # has the value of the 3DGUT render, and the raster pass receives λ x the same upstream gradient, only
+                # to feed means2d (absgrad / radii) to the gradient-based densification (rescaled by 1/λ there).
+                if self.render_cfg.get("eval3d", False):
+                    lam = self.render_cfg.get("eval3d_shadow_lambda", 1e-3)
+                    renders_e, alphas_e, _ = rasterization(
+                        means=gs.means, quats=gs.quats, scales=gs.scales,
+                        opacities=gs.opacities.squeeze(-1)*opaticy_mask if opaticy_mask is not None else gs.opacities.squeeze(-1),
+                        colors=features, viewmats=torch.linalg.inv(cam.camtoworlds)[None, ...], Ks=cam.Ks[None, ...],
+                        width=cam.W if new_W is None else new_W, height=cam.H if new_H is None else new_H,
+                        packed=False, sparse_grad=False, rasterize_mode="classic", distloss=False,
+                        with_ut=True, with_eval3d=True, **kwargs,
+                    )
+                    renders = renders_e + lam * (renders - renders.detach())
+                    alphas = alphas_e + lam * (alphas - alphas.detach())
+                # render.raytrace (default off): the image is rendered by the 3DGRT OptiX tracer (per-ray max-response
+                # compositing, per-ray sort), with the same λ-scaled classic raster shadow pass for densification
+                # gradients as render.eval3d. Kernel degree / build come from trainer.tracer (use a private build when
+                # changing the degree, see scripts/genrefine/rt_vs_raster.py).
+                elif self.render_cfg.get("raytrace", False):
+                    lam = self.render_cfg.get("eval3d_shadow_lambda", 1e-3)
+                    renders_t, alphas_t = self.raytrace_features(
+                        gs, gs.opacities.squeeze(-1)*opaticy_mask if opaticy_mask is not None else gs.opacities.squeeze(-1),
+                        features, cam, cam.H if new_H is None else new_H, cam.W if new_W is None else new_W)
+                    renders = renders_t[None] + lam * (renders - renders.detach())
+                    alphas = alphas_t[None] + lam * (alphas - alphas.detach())
+                # render.raytrace_material_only (default off, "hybrid"): RGB, depth, alpha, normals and densification stay on
+                # the classic rasterizer; only the material channels (render.raytrace_material_keys, default albedo /
+                # roughness / metallic) are replaced by the 3DGRT render of the same Gaussians with the geometry detached, so
+                # the material prior losses update only the per-Gaussian material attributes.
+                elif self.render_cfg.get("raytrace_material_only", False):
+                    keys = list(self.render_cfg.get("raytrace_material_keys", ["_albedos", "_roughnesses", "_metallics"]))
+                    offs, o = {}, 3
+                    for k, v in gs.extras.items(): offs[k] = (o, o + v.shape[-1]); o += v.shape[-1]
+                    sel = sorted([k for k in keys if k in offs], key=lambda k: offs[k][0])
+                    traced, _ = self.raytrace_features(
+                        gs, gs.opacities.squeeze(-1)*opaticy_mask if opaticy_mask is not None else gs.opacities.squeeze(-1),
+                        torch.cat([features[:, offs[k][0]:offs[k][1]] for k in sel], -1), cam,
+                        cam.H if new_H is None else new_H, cam.W if new_W is None else new_W, detach_geometry=True)
+                    r, pieces, pos, i = renders[0], [], 0, 0
+                    for k in sel:
+                        a0, a1 = offs[k]; pieces += [r[..., pos:a0], traced[..., i:i + a1 - a0]]; pos, i = a1, i + a1 - a0
+                    renders = torch.cat(pieces + [r[..., pos:]], -1)[None]
                 
             renders = renders[0]
             alphas = alphas[0]
@@ -747,10 +842,17 @@ class BasicTrainer(nn.Module):
             if info["radii"].shape[-1] == 2:
                 info["radii"] = torch.max(info["radii"], dim=-1).values
             
-            if not return_info:
-                return torch.clamp(rendered_rgb, max=1.0), rendered_depth, alphas, rendered_extras
+            # render.raster_clip_mode: clamp (default, no gradient above 1) or ste (same forward value, identity backward)
+            clip_mode = self.render_cfg.get("raster_clip_mode", "clamp")
+            assert clip_mode in ("clamp", "ste"), f"unknown raster_clip_mode {clip_mode}"
+            if clip_mode == "ste":
+                clipped_rgb = rendered_rgb + (torch.clamp(rendered_rgb, max=1.0) - rendered_rgb).detach()
             else:
-                return torch.clamp(rendered_rgb, max=1.0), rendered_depth, alphas, rendered_extras, info
+                clipped_rgb = torch.clamp(rendered_rgb, max=1.0)
+            if not return_info:
+                return clipped_rgb, rendered_depth, alphas, rendered_extras
+            else:
+                return clipped_rgb, rendered_depth, alphas, rendered_extras, info
         
         # render rgb and opacity
         rgb, depth, opacity, extras, info = render_fn(return_info=True)
@@ -816,7 +918,8 @@ class BasicTrainer(nn.Module):
         }
         
         
-        if self.training and update_info:
+        # With geometry frozen and no CamPose, nothing upstream requires grad (stage 2).
+        if self.training and update_info and self.info["means2d"].requires_grad:
             self.info["means2d"].retain_grad()
         
         return results, render_fn
@@ -1092,13 +1195,13 @@ class BasicTrainer(nn.Module):
         if self.normal_loss_fn is not None \
             and (self.losses_dict.normal.get("end_step", None) is None or step < self.losses_dict.normal.end_step):
             normal_loss = self.normal_loss_fn(pred_normal, gt_normal, mask=gt_occupied_mask)
-            loss_dict.update({"normal_loss": self.losses_dict.normal.w * normal_loss})
+            loss_dict.update({"normal_loss": self._decayed_w(self.losses_dict.normal, step) * normal_loss})
 
         # normal cos loss
         if self.normal_cos_loss_fn is not None \
             and (self.losses_dict.normal_cos.get("end_step", None) is None or step < self.losses_dict.normal_cos.end_step):
             normal_cos_loss = self.normal_cos_loss_fn(pred_normal, gt_normal, mask=gt_occupied_mask)
-            loss_dict.update({"normal_cos_loss": self.losses_dict.normal_cos.w * normal_cos_loss})
+            loss_dict.update({"normal_cos_loss": self._decayed_w(self.losses_dict.normal_cos, step) * normal_cos_loss})
         
         # normal tv loss
         if self.normal_tv_loss_fn is not None:
@@ -1135,7 +1238,38 @@ class BasicTrainer(nn.Module):
                     w = w + (w_final - w) * (step - decay_start_step) / (decay_end_step - decay_start_step)
             
             loss_stat_dict["albedo_w"] = w
-            loss_dict.update({"albedo_loss": w * albedo_loss})
+            if self.losses_dict.albedo.get("scale_invariant", False):
+                # scale-invariant prior (default off): L1 of log(linear albedo) differences minus their masked mean per
+                # image, so the prior constrains spatial structure and relative brightness but not the absolute level
+                to_lin = lambda x: torch.where(x <= 0.04045, x / 12.92, ((x.clamp_min(0) + 0.055) / 1.055) ** 2.4)
+                d = torch.log(to_lin(pred_albedo) + 1e-3) - torch.log(to_lin(gt_albedo) + 1e-3)
+                m3 = gt_occupied_mask[..., None].expand_as(d).float()
+                d = d - (d * m3).sum() / m3.sum().clamp_min(1.0)
+                albedo_loss = (d.abs() * m3).sum() / m3.sum().clamp_min(1.0)
+            # optional D-SSIM term on the masked sRGB albedo (default 0 = plain L1, unchanged behaviour):
+            # total = w * ((1 - ssim_w) * L1 + ssim_w * (1 - SSIM))
+            albedo_ssim_w = self.losses_dict.albedo.get("ssim_w", 0.0)
+            if albedo_ssim_w > 0:
+                m3 = gt_occupied_mask[..., None]
+                albedo_dssim = 1 - self.ssim(
+                    (gt_albedo * m3).permute(2, 0, 1)[None, ...], (pred_albedo * m3).permute(2, 0, 1)[None, ...]
+                )
+                loss_dict.update({
+                    "albedo_loss": w * (1 - albedo_ssim_w) * albedo_loss,
+                    "albedo_ssim_loss": w * albedo_ssim_w * albedo_dssim,
+                })
+            else:
+                loss_dict.update({"albedo_loss": w * albedo_loss})
+            # optional gradient-domain L1 (default 0 = off): emphasises fine-scale structure
+            albedo_grad_w = self.losses_dict.albedo.get("grad_w", 0.0)
+            if albedo_grad_w > 0:
+                m3 = gt_occupied_mask[..., None]
+                pm, gm = pred_albedo * m3, gt_albedo * m3
+                mx = m3[:, 1:] * m3[:, :-1]; my = m3[1:, :] * m3[:-1, :]
+                gx = torch.abs((pm[:, 1:] - pm[:, :-1]) - (gm[:, 1:] - gm[:, :-1])) * mx
+                gy = torch.abs((pm[1:, :] - pm[:-1, :]) - (gm[1:, :] - gm[:-1, :])) * my
+                albedo_grad_loss = (gx.sum() + gy.sum()) / (mx.expand_as(gx).sum() + my.expand_as(gy).sum()).clamp_min(1.0)
+                loss_dict.update({"albedo_grad_loss": w * albedo_grad_w * albedo_grad_loss})
         
         # metallic loss
         if self.metallic_loss_fn is not None and self.losses_dict.metallic.w > 0 \
@@ -1157,7 +1291,15 @@ class BasicTrainer(nn.Module):
                     w = w + (w_final - w) * (step - decay_start_step) / (decay_end_step - decay_start_step)
             
             loss_stat_dict["metallic_w"] = w
-            loss_dict.update({"metallic_loss": w * metallic_loss})
+            metallic_ssim_w = self.losses_dict.metallic.get("ssim_w", 0.0)
+            if metallic_ssim_w > 0:
+                m1 = gt_occupied_mask
+                to3 = lambda x: (x * m1)[None, None].repeat(1, 3, 1, 1)
+                metallic_dssim = 1 - self.ssim(to3(gt_metallic), to3(pred_metallic))
+                loss_dict.update({"metallic_loss": w * (1 - metallic_ssim_w) * metallic_loss,
+                                  "metallic_ssim_loss": w * metallic_ssim_w * metallic_dssim})
+            else:
+                loss_dict.update({"metallic_loss": w * metallic_loss})
             
         # roughness loss
         if self.roughness_loss_fn is not None and self.losses_dict.roughness.w > 0 \
@@ -1179,7 +1321,15 @@ class BasicTrainer(nn.Module):
                     w = w + (w_final - w) * (step - decay_start_step) / (decay_end_step - decay_start_step)
 
             loss_stat_dict["roughness_w"] = w
-            loss_dict.update({"roughness_loss": w * roughness_loss})
+            roughness_ssim_w = self.losses_dict.roughness.get("ssim_w", 0.0)
+            if roughness_ssim_w > 0:
+                m1 = gt_occupied_mask
+                to3 = lambda x: (x * m1)[None, None].repeat(1, 3, 1, 1)
+                roughness_dssim = 1 - self.ssim(to3(gt_roughness), to3(pred_roughness))
+                loss_dict.update({"roughness_loss": w * (1 - roughness_ssim_w) * roughness_loss,
+                                  "roughness_ssim_loss": w * roughness_ssim_w * roughness_dssim})
+            else:
+                loss_dict.update({"roughness_loss": w * roughness_loss})
         
         # ----- reg loss -----
         opacity_entropy_reg = self.losses_dict.get("opacity_entropy", None)
@@ -1320,7 +1470,7 @@ class BasicTrainer(nn.Module):
         for k, v in loss_dict.items():
             if torch.isnan(v).any():
                 logger.warning(f"Loss {k} is NaN")
-                import pdb; pdb.set_trace()
+                raise RuntimeError("models/trainers/base.py:1466: stopped (was a live pdb; a detached job would hang silently)")
         
         
         return loss_dict, loss_stat_dict
@@ -1486,6 +1636,9 @@ class BasicTrainer(nn.Module):
             model.step = step
             if class_name not in model_state_dict:
                 logger.warning(f"Cannot find {class_name} in the checkpoint")
+                if class_name == "AlbedoGain":  # newly added scalar: keep it at its initial value instead of dropping it
+                    logger.warning("Keeping AlbedoGain at its initial value")
+                    continue
                 if class_name in self.gaussian_classes:
                     self.gaussian_classes.pop(class_name)
                     logger.warning(f"Remove {class_name} from the model")
@@ -1506,8 +1659,9 @@ class BasicTrainer(nn.Module):
     def freeze_geometry(self) -> None:
         for model in self.models.values():
             if hasattr(model, "freeze_geometry") and callable(model.freeze_geometry):
-                logger.info(f"Freezing geometry for {model.__class__.__name__}")
-                model.freeze_geometry(self.optimizer)
+                keep = list(self.render_cfg.get("freeze_geometry_keep", []) or [])
+                logger.info(f"Freezing geometry for {model.__class__.__name__}" + (f" (keeping {keep} trainable)" if keep else ""))
+                model.freeze_geometry(self.optimizer, keep=keep) if keep else model.freeze_geometry(self.optimizer)
     
     def freeze_material(self) -> None:
         for model in self.models.values():

@@ -148,7 +148,8 @@ def _derive_self_point_light_reanchor_transform(dataset):
 def _setup_default_point_light_reanchor(cfg: OmegaConf, dataset) -> None:
     tracer_cfg = cfg.trainer.tracer
     light_file = tracer_cfg.get("point_lights_file", None)
-    if light_file is None or str(light_file).strip() == "":
+    light_json = tracer_cfg.get("point_lights_json", None)
+    if (light_file is None or str(light_file).strip() == "") and (light_json is None or str(light_json).strip() == ""):
         return
 
     raw_reanchor = tracer_cfg.get("point_lights_file_reanchor", None)
@@ -936,6 +937,7 @@ def _material_value_to_logit(value: float, device: torch.device, dtype: torch.dt
     return torch.logit(torch.tensor(clamped, device=device, dtype=dtype))
 
 
+
 def _apply_gaussian_material_overrides(
     trainer: BasicTrainer,
     metallic: Optional[float] = None,
@@ -1419,6 +1421,7 @@ def do_evaluation(
                 f"{args.spiral_target_distance_m}m. Saving at {render_fps} FPS."
             )
         elif camera_interp_steps > 0:
+            trainer.temporal_interp_enabled = True
             render_dataset = _InterpolatedCameraRenderSet(
                 datasource=dataset.pixel_source,
                 start_timestep=start_timestep,
@@ -1464,6 +1467,9 @@ def do_evaluation(
             measure_fps=args.measure_fps,
         )
         
+        if args.save_frames_png is not None:
+            save_test_frames_png(args, cfg, dataset, render_results, start_timestep, num_eval_timesteps, num_cams)
+
         if log_metrics and render_compute_metrics:
             eval_dict = {}
             for k, v in render_results.items():
@@ -1549,6 +1555,13 @@ def do_evaluation(
             os.makedirs(video_output_dir)
         
         for traj_type, traj in render_traj.items():
+            if "CamPose" in trainer.models and trainer.models["CamPose"].ref_c2ws is not None:
+                # novel views skip CamPose in the trainer: correct the trajectory here, with the delta of the nearest frame of the rendering camera
+                cam = dataset.pixel_source.camera_data[1 if dataset.type == "argoverse" else 0]
+                frames = torch.linspace(0, dataset.pixel_source.num_frames - 1, len(traj)).round().long()
+                ids = cam.unique_img_idx.cpu()[frames].to(trainer.models["CamPose"].embeds.weight.device)
+                with torch.no_grad():
+                    traj = torch.stack([trainer.models["CamPose"](c.float().to(ids.device), i) for c, i in zip(traj, ids)]).to(traj.device)
             # Prepare rendering data
             render_data = dataset.prepare_novel_view_render_data(traj)
             
@@ -1561,6 +1574,89 @@ def do_evaluation(
             )
             logger.info(f"Saved novel view video for trajectory type: {traj_type} to {save_path}")
             
+# --save_frames_png: lossless per-frame PNGs of one camera's test frames in the unified-scorer layout
+# (scripts/eval/eval_unified.py): <root>/<method>/<scene>/<task>/{t:03d}_<cam>.png, task = nvs | relight_<GT env folder> for the
+# RGB, albedo / normal / roughness / metallic for the G-buffer (written once, envmap-independent). Conventions in
+# tools/README_save_frames_png.md. render_results lists are in vis order: index = (timestep - start_timestep) * num_cams + cam.
+CAMPOSE_INTERP_MODES = ("interp", "interp_so3", "spline")
+CAMPOSE_DEFAULT_MODE = "interp"  # --campose_mode auto with a CamPose checkpoint
+PNG_GBUFFER = {"albedo": "albedos", "normal": "normals", "roughness": "roughnesses", "metallic": "metallics"}
+
+
+def save_test_frames_png(args, cfg, dataset, render_results, start_timestep, num_eval_timesteps, num_cams):
+    import cv2
+    if args.png_task is not None:
+        task = args.png_task
+    elif args.new_envmap_path is not None:
+        task = "relight_" + os.path.basename(os.path.dirname(os.path.abspath(args.new_envmap_path)))  # GT env folder, e.g. citrus_orchard_4k
+    else:
+        task = "nvs"
+    scene = args.png_scene or os.path.basename(os.path.normpath(str(cfg.data.data_root)))
+    root = os.path.join(args.save_frames_png, args.png_method, scene)
+    cam = args.png_cam
+    frames = [int(t) for t in dataset.test_timesteps] if not args.png_all_frames else list(range(dataset.num_img_timesteps))
+    frames = [t for t in frames if start_timestep <= t < start_timestep + num_eval_timesteps]
+    first_frame = int(dataset.start_timestep)  # GT file stems are absolute frame ids
+    rgb_key = "pbr_colors" if args.png_rgb == "pbr" else "rgbs"
+    if getattr(args, "spiral_timestep", None) is not None:  # spiral: results hold one image per spiral frame -> files 000..N-1
+        frames = list(range(len(render_results.get(rgb_key, []) or render_results.get("rgbs", []))))
+        start_timestep, num_cams, cam, first_frame = 0, 1, 0, 0
+    jobs = [(task, rgb_key)] + [(k, v) for k, v in PNG_GBUFFER.items()
+                                if args.png_gbuffer == "always" or (args.png_gbuffer == "nvs" and task == "nvs")]
+    n = 0
+    for tk, key in jobs:
+        arrs = render_results.get(key, [])
+        if len(arrs) == 0:
+            logger.warning(f"--save_frames_png: no '{key}' in the render results, {tk} skipped")
+            continue
+        out = os.path.join(root, tk)
+        os.makedirs(out, exist_ok=True)
+        for t in frames:
+            x = np.asarray(arrs[(t - start_timestep) * num_cams + cam], dtype=np.float32)
+            if tk == "normal":
+                # render_results normals are (n + 1) / 2 of outputs["normal"] (OpenCV camera axes with y, z negated) -> OpenCV axes
+                n_cv = 2.0 * x - 1.0
+                n_cv[..., 1:] *= -1.0
+                x = (n_cv + 1.0) / 2.0
+            if args.png_bits == 16:
+                x = np.round(np.clip(x, 0.0, 1.0) * 65535.0).astype(np.uint16)
+            else:
+                x = np.round(np.clip(x, 0.0, 1.0) * 255.0).astype(np.uint8)
+            if x.ndim == 3 and x.shape[-1] == 1:
+                x = x[..., 0]
+            elif x.ndim == 3:
+                x = x[..., ::-1]
+            cv2.imwrite(os.path.join(out, f"{first_frame + t:03d}_{cam}.png"), x)
+            n += 1
+    if args.png_drcond:  # Gen. Render condition in the DiffusionRenderer encoding, the same values the eval videos hold: drcond_<attr>/{t:03d}_<cam>.png
+        from utils.visualization import depth_to_grayscale
+        for tk, key in (("albedo", "full_albedos"), ("normal", "normals"), ("roughness", "full_roughnesses"), ("metallic", "metallics"), ("normalized_depth", "depths")):
+            arrs = render_results.get(key, [])
+            if len(arrs) == 0:
+                logger.warning(f"--png_drcond: no '{key}' in the render results, {tk} skipped")
+                continue
+            out = os.path.join(root, "drcond_" + tk)
+            os.makedirs(out, exist_ok=True)
+            for t in frames:
+                i = (t - start_timestep) * num_cams + cam
+                x = np.asarray(arrs[i], dtype=np.float32)
+                if tk == "normalized_depth":  # as the normalized_depths video: per-frame percentile range, sky (opacity < 0.05) = 1
+                    x = x[..., 0] if x.ndim == 3 else x
+                    x = depth_to_grayscale(x, np.asarray(render_results["opacities"][i], dtype=np.float32).reshape(x.shape))
+                if x.ndim == 2 or x.shape[-1] == 1:
+                    x = np.repeat(x.reshape(x.shape[0], x.shape[1], 1), 3, -1)  # grey channels as 3-channel images, like the DR prior
+                x = np.round(np.clip(x, 0.0, 1.0) * (65535.0 if args.png_bits == 16 else 255.0)).astype(np.uint16 if args.png_bits == 16 else np.uint8)
+                cv2.imwrite(os.path.join(out, f"{first_frame + t:03d}_{cam}.png"), x[..., ::-1])
+                n += 1
+    if args.png_depth and len(render_results.get("depths", [])) > 0:  # raw rendered depth (render_results "depths", metres), float32 .npy
+        out = os.path.join(root, "depth")
+        os.makedirs(out, exist_ok=True)
+        for t in frames:
+            d = np.asarray(render_results["depths"][(t - start_timestep) * num_cams + cam], dtype=np.float32)
+            np.save(os.path.join(out, f"{first_frame + t:03d}_{cam}.npy"), d[..., 0] if d.ndim == 3 else d)
+    logger.info(f"Saved {n} PNGs ({[j[0] for j in jobs]}, cam {cam}, frames {[first_frame + t for t in frames]}) to {root}")
+
+
 def main(args):
     log_dir = os.path.dirname(args.resume_from)
     saved_config_path = os.path.join(log_dir, "config.yaml")
@@ -1574,6 +1670,9 @@ def main(args):
         opts=args.opts,
         overlays=args.config_overlay,
     )
+    if args.pbr_clip_mode is not None:
+        cfg.trainer.render.pbr_clip_mode = args.pbr_clip_mode
+        logger.info(f"PBR clip mode: {args.pbr_clip_mode}")
     args.enable_wandb = False
     os.makedirs(_video_output_dir(cfg, args, args.postfix), exist_ok=True)
     if args.log_metrics:
@@ -1624,6 +1723,35 @@ def main(args):
         f"Resuming training from {args.resume_from}, starting at step {trainer.step}"
     )
 
+    # CamPose holds per-image deltas learned for train images only (test images stay at zero).
+    if "CamPose" in trainer.models:
+        # the learned deltas mostly track scene drift over time, so interpolated deltas align test / external views
+        # (Waymo003 100f test: stored 25.20, off 30.89, interp 32.63 dB; 1cam path3 external: 0.9 vs 2.2 px)
+        campose_mode = CAMPOSE_DEFAULT_MODE if args.campose_mode == "auto" else args.campose_mode
+        if campose_mode == "stored":
+            logger.warning("=" * 80 + "\nCamPose checkpoint evaluated with mode=stored: test frames get ZERO deltas and are misaligned. "
+                           "Use the default --campose_mode auto unless this is intended.\n" + "=" * 80)
+        if campose_mode == "off":
+            del trainer.models["CamPose"]
+        elif campose_mode in CAMPOSE_INTERP_MODES:
+            trainer.models["CamPose"].interpolate_untrained(dataset.train_indices, dataset.pixel_source.num_cams, mode=campose_mode)
+            if args.campose_novel == "world":
+                ref = torch.eye(4).repeat(trainer.models["CamPose"].embeds.weight.shape[0], 1, 1)
+                for cam in dataset.pixel_source.camera_data.values():
+                    ref[cam.unique_img_idx.cpu()] = cam.cam_to_worlds.cpu().float()
+                trainer.models["CamPose"].set_reference_poses(ref)
+    else:
+        campose_mode = "none"
+    campose_state = dict(present=campose_mode != "none", mode=campose_mode, novel=args.campose_novel if campose_mode in CAMPOSE_INTERP_MODES else None)
+    logger.info(f"CamPose state: {campose_state}")
+    os.makedirs(_metrics_output_dir(cfg, args, args.postfix), exist_ok=True)
+    with open(os.path.join(_metrics_output_dir(cfg, args, args.postfix), "campose.json"), "w") as f:
+        json.dump(campose_state, f)
+    if args.save_frames_png:  # next to the PNGs, picked up by the scorers
+        png_dir = os.path.join(args.save_frames_png, args.png_method, args.png_scene or os.path.basename(os.path.normpath(str(cfg.data.data_root))))
+        os.makedirs(png_dir, exist_ok=True)
+        with open(os.path.join(png_dir, "campose.json"), "w") as f:
+            json.dump(campose_state, f)
     insert_motion_start_timestep = args.insert_motion_start_timestep
     if insert_motion_start_timestep is None:
         insert_motion_start_timestep = int(args.eval_start_timestep or 0)
@@ -1900,6 +2028,19 @@ def main(args):
                 f"yaw_left={args.cam_yaw_left_deg:.3f}deg, pitch_up={args.cam_pitch_up_deg:.3f}deg, roll_left={args.cam_roll_left_deg:.3f}deg"
             )
 
+    # relight with a render-dataset HDRI: its lighting.json (next to the .exr, or --lighting_json) holds the extra azimuth that
+    # Blender's world mapping added; apply it as the envmap rotation (same sign as the Blender world rotation)
+    if args.new_envmap_path is not None and args.envmap_rotation is None and not args.ignore_lighting_json:
+        lj = args.lighting_json or os.path.join(os.path.dirname(args.new_envmap_path), "lighting.json")
+        if os.path.exists(lj):
+            with open(lj) as f:
+                az = float(json.load(f).get("extra_azimuth_deg", 0) or 0)
+            logger.info(f"lighting.json {lj}: extra_azimuth_deg = {az}")
+            if abs(az) > 1e-6:
+                args.envmap_rotation = az
+        elif args.lighting_json:
+            raise FileNotFoundError(f"lighting.json {lj} does not exist.")
+
     if args.envmap_rotation is not None:
         trainer.set_envmap_rotation(args.envmap_rotation, rotate_vertical=args.envmap_rotation_vertical)
         logger.info(f"Applied initial envmap rotation: {args.envmap_rotation} degrees (vertical={args.envmap_rotation_vertical})")
@@ -1995,7 +2136,18 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser("Train Gaussian Splatting for a single scene")    
     # eval
     parser.add_argument("--resume_from", default=None, help="path to checkpoint to resume from", type=str, required=True)
-    parser.add_argument("--render_video_postfix", type=str, default=None, help="an optional postfix for video")    
+    parser.add_argument("--render_video_postfix", type=str, default=None, help="an optional postfix for video")
+    parser.add_argument("--save_frames_png", type=str, default=None, help="root for lossless test-frame PNGs: <root>/<method>/<scene>/<task>/{t:03d}_<cam>.png (scripts/eval/eval_unified.py layout, tools/README_save_frames_png.md)")
+    parser.add_argument("--png_method", type=str, default="ours", help="method folder for --save_frames_png")
+    parser.add_argument("--png_scene", type=str, default=None, help="scene folder for --save_frames_png (default: basename of data.data_root, e.g. pathv2_1)")
+    parser.add_argument("--png_task", type=str, default=None, help="RGB task folder (default: nvs, or relight_<folder of --new_envmap_path>)")
+    parser.add_argument("--png_rgb", type=str, default="pbr", choices=["pbr", "rgb"], help="RGB written for the task: pbr = PBR render (default), rgb = Gaussian raster RGB")
+    parser.add_argument("--png_gbuffer", type=str, default="nvs", choices=["nvs", "always", "never"], help="write albedo / normal / roughness / metallic: on the nvs run (default), on every run, or never")
+    parser.add_argument("--png_bits", type=int, default=8, choices=[8, 16], help="PNG bit depth for --save_frames_png (8 = same quantization as the baselines)")
+    parser.add_argument("--png_cam", type=int, default=0, help="camera index (position in the camera list) for --save_frames_png; 0 = front")
+    parser.add_argument("--png_all_frames", action="store_true", help="--save_frames_png for every frame instead of the test frames")
+    parser.add_argument("--png_depth", action="store_true", help="--save_frames_png also writes the raw rendered depth (metres) as <root>/<method>/<scene>/depth/{t:03d}_<cam>.npy")
+    parser.add_argument("--png_drcond", action="store_true", help="--save_frames_png also writes the GR condition in the DR encoding (full_albedos sRGB with sky fill, normals in OpenGL axes (n+1)/2, full_roughnesses, metallics, per-frame percentile normalized depth with sky 1) as <root>/<method>/<scene>/drcond_<attr>/{t:03d}_<cam>.png")
     parser.add_argument("--video_output_dir", type=str, default=None, help="exact directory for rendered videos")
     parser.add_argument("--metrics_output_dir", type=str, default=None, help="exact directory for eval metric JSONs")
     parser.add_argument("--save_catted_videos", type=bool, default=False, help="visualize lidar on image")
@@ -2024,6 +2176,9 @@ if __name__ == "__main__":
     parser.add_argument("--new_envmap_path_res", type=int, default=1024, help="spatial resolution of the new envmap to use for rendering (if applicable)")
     parser.add_argument("--new_envmap_pbr_only", action="store_true", help="use --new_envmap_path only for PBR lighting; keep sky rendering from checkpoint")
     parser.add_argument("--envmap_rotation", type=float, default=None, help="initial envmap rotation angle in degrees before rendering")
+    parser.add_argument("--lighting_json", type=str, default=None, help="lighting.json of the relight scene (default: next to --new_envmap_path); its extra_azimuth_deg becomes the envmap rotation unless --envmap_rotation is given")
+    parser.add_argument("--ignore_lighting_json", action="store_true", help="do not read the extra azimuth from lighting.json")
+    parser.add_argument("--pbr_clip_mode", type=str, default=None, choices=["soft", "hard"], help="override trainer.render.pbr_clip_mode (checkpoints without it use soft)")
     parser.add_argument("--envmap_rotation_vertical", action="store_true", help="rotate the envmap vertically instead of horizontally")
     parser.add_argument("--calibrate_envmap", action="store_true", help="calibrate the envmap by the camera direction of the first frame")
     parser.add_argument("--dataset_source", type=str, default=None, choices=["primary", "external"], help="self dataset source used for rendering/eval")
@@ -2052,6 +2207,13 @@ if __name__ == "__main__":
     parser.add_argument("--spiral_fps", type=int, default=None, help="optional FPS override for spiral render mode")
     parser.add_argument("--isosurface_render", action="store_true", help="render using isosurface rendering")
     parser.add_argument("--no_pbr", action="store_true", help="whether to use pbr rendering")
+    parser.add_argument("--campose_mode", type=str, default="auto", choices=["auto", "stored", "interp", "interp_so3", "spline", "off"],
+                        help="per-image pose deltas of a CamPose checkpoint at eval: stored (as trained, test images get zero), interp (test images interpolated from "
+                             "neighbouring train frames), interp_so3 (same on translation + axis-angle), spline (smoothing spline over the train frames), "
+                             "off; auto = CAMPOSE_DEFAULT_MODE. Without CamPose in the model there is no correction")
+    parser.add_argument("--campose_novel", type=str, default="world", choices=["world", "right"],
+                        help="with an interpolated campose_mode, poses other than the trained camera's (external source, render.render_novel): "
+                             "world = world-frame correction C(t) * c2w, C(t) = c2w_ref(t) * delta(t) * c2w_ref(t)^-1; right = c2w * delta(t) (external source only, as before)")
     parser.add_argument("--log_metrics", action="store_true", help="whether to log metrics to wandb and save to json")
     parser.add_argument("--eval_headlight", action="store_true", help="enable eval-only two-point headlight mode")
     parser.add_argument("--insert_rigid_ply", type=str, default=None, help="optional rigid canonical PLY to insert at eval-time")

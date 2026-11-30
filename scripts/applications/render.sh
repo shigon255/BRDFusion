@@ -79,6 +79,39 @@ fi
 CKPT_DIR="$(cd "$(dirname "${CKPT}")" && pwd)"
 RUN_ROOT="$(dirname "${CKPT_DIR}")"
 
+# All *_TIMESTEP-like env vars below (START/END/TIMESTEP/ANCHOR_TIMESTEP/
+# MOVE_ANCHOR_TIMESTEP/MOTION_START_TIMESTEP/CALIBRATE_ENVMAP_TIMESTEP/...) are ABSOLUTE
+# scene frame numbers, matching every example in the README. tools/eval.py validates and
+# consumes them as RELATIVE offsets into the checkpoint's own loaded (start/end-restricted)
+# dataset, so they must be converted using the checkpoint's own data.start_timestep before
+# being passed through -- read it from the checkpoint's saved config.yaml.
+CKPT_CONFIG="${CKPT_DIR}/config.yaml"
+CKPT_START_TIMESTEP=0
+if [[ -f "${CKPT_CONFIG}" ]]; then
+  if ! CKPT_START_TIMESTEP="$(${PYTHON_BIN} -c "
+from omegaconf import OmegaConf
+print(int(OmegaConf.load('${CKPT_CONFIG}').data.start_timestep))
+" 2>/dev/null)" || [[ -z "${CKPT_START_TIMESTEP}" ]]; then
+    echo "[WARN] Could not read data.start_timestep from ${CKPT_CONFIG}; assuming 0." >&2
+    CKPT_START_TIMESTEP=0
+  fi
+else
+  echo "[WARN] No config.yaml next to CKPT (${CKPT_CONFIG}); assuming data.start_timestep=0." >&2
+fi
+if [[ "${CKPT_START_TIMESTEP}" != "0" ]]; then
+  echo "[INFO] Checkpoint's data.start_timestep=${CKPT_START_TIMESTEP}; timestep env vars are absolute scene frame numbers and will be offset by -${CKPT_START_TIMESTEP} before reaching eval.py." >&2
+fi
+
+# Converts an ABSOLUTE scene frame number to one relative to this checkpoint's loaded
+# range. No-op (prints nothing) when value is empty, so "${X:-<relative default>}"
+# fallback chains built from the result still resolve correctly.
+to_relative_timestep() {
+  local value="$1"
+  if [[ -n "${value}" ]]; then
+    echo "$((value - CKPT_START_TIMESTEP))"
+  fi
+}
+
 # Time range / camera path. These settings select render poses only; they must
 # not rewrite the dataset window because checkpoint shapes depend on it.
 if [[ -n "${START:-}" || -n "${END:-}" ]]; then
@@ -107,12 +140,17 @@ elif [[ -n "${NUM_FRAMES:-}" ]]; then
   fi
   append_tag "num${NUM_FRAMES}"
 fi
+# START/END/tags above stay absolute (human-readable); START_REL is what actually
+# reaches eval.py's --eval_start_timestep and every ${START:-0}-style fallback below.
+START_REL="$(to_relative_timestep "${START:-}")"
 if [[ -n "${CAM_IDS}" ]]; then
   append_tag "cams$(safe_tag "${CAM_IDS}")"
 fi
 
 CAMERA_INTERP_STEPS="${CAMERA_INTERP_STEPS:-0}"
 TIMESTEP="${TIMESTEP:-${SPIRAL_TIMESTEP:-}}"
+# TIMESTEP stays absolute for the tag below; TIMESTEP_REL is what reaches --spiral_timestep.
+TIMESTEP_REL="$(to_relative_timestep "${TIMESTEP:-}")"
 CAM_ID="${CAM_ID:-${SPIRAL_CAM_ID:-0}}"
 SPIRAL_FRAMES="${SPIRAL_FRAMES:-120}"
 SPIRAL_LOOPS="${SPIRAL_LOOPS:-1}"
@@ -159,7 +197,7 @@ if [[ -n "${TIMESTEP}" ]]; then
   trajectory_tag="$(safe_tag "${SPIRAL_TRAJECTORY_MODE}")"
   base_spiral_tag="spiral_timestep${TIMESTEP}_cam${CAM_ID}_frames${SPIRAL_FRAMES}_loops${loops_tag}_mode${trajectory_tag}_r${radius_tag}_target${target_tag}"
   EXTRA_EVAL_ARGS+=(
-    --spiral_timestep "${TIMESTEP}"
+    --spiral_timestep "${TIMESTEP_REL}"
     --spiral_cam_id "${CAM_ID}"
     --spiral_frames "${SPIRAL_FRAMES}"
     --spiral_loops "${SPIRAL_LOOPS}"
@@ -353,7 +391,10 @@ print(",".join(classes.keys()))
 INNERPY
 )"
     fi
-    INSERT_ANCHOR_TIMESTEP="${INSERT_ANCHOR_TIMESTEP:-${ANCHOR_TIMESTEP:-${START:-0}}}"
+    # INSERT_ANCHOR_TIMESTEP/ANCHOR_TIMESTEP, if explicitly set, are absolute and need
+    # conversion; falling back to START_REL (already relative) needs none.
+    INSERT_ANCHOR_TIMESTEP="$(to_relative_timestep "${INSERT_ANCHOR_TIMESTEP:-${ANCHOR_TIMESTEP:-}}")"
+    INSERT_ANCHOR_TIMESTEP="${INSERT_ANCHOR_TIMESTEP:-${START_REL:-0}}"
     INSERT_ANCHOR_CAM_ID="${INSERT_ANCHOR_CAM_ID:-0}"
     INSERT_FORWARD_M="${INSERT_FORWARD_M:-8.0}"
     INSERT_RIGHT_M="${INSERT_RIGHT_M:-0.0}"
@@ -406,7 +447,8 @@ if [[ -n "${ASSET_SPEC}" ]]; then
   OBJECT_INDEX="${OBJECT_INDEX:-}"
   CLASS_NAME="${CLASS_NAME:-}"
   CLASSES="${CLASSES:-}"
-  ANCHOR_TIMESTEP="${ANCHOR_TIMESTEP:-${START:-0}}"
+  ANCHOR_TIMESTEP="$(to_relative_timestep "${ANCHOR_TIMESTEP:-}")"
+  ANCHOR_TIMESTEP="${ANCHOR_TIMESTEP:-${START_REL:-0}}"
   ANCHOR_CAM_ID="${ANCHOR_CAM_ID:-0}"
   SOURCE_ANCHOR_TIMESTEP="${SOURCE_ANCHOR_TIMESTEP:-}"
   FORWARD_M="${FORWARD_M:-8.0}"
@@ -422,7 +464,7 @@ if [[ -n "${ASSET_SPEC}" ]]; then
   SEARCH_RADIUS_M="${SEARCH_RADIUS_M:-8.0}"
   SEARCH_STEP_M="${SEARCH_STEP_M:-2.0}"
   TARGET_WORLD_XYZ="${TARGET_WORLD_XYZ:-}"
-  TARGET_WORLD_TIMESTEP="${TARGET_WORLD_TIMESTEP:-}"
+  TARGET_WORLD_TIMESTEP="$(to_relative_timestep "${TARGET_WORLD_TIMESTEP:-}")"
   TARGET_WORLD_YAW_DEG="${TARGET_WORLD_YAW_DEG:-}"
   REMOVE_EXISTING_TARGET_NODES="${REMOVE_EXISTING_TARGET_NODES:-1}"
 
@@ -626,6 +668,7 @@ if [[ -n "${MOVE_SPEC}" ]]; then
   append_tag "move_$(safe_tag "${move_spec_basename%.json}")"
   EXTRA_EVAL_ARGS+=(--move_rigid_specs_json "${MOVE_SPEC}")
 elif [[ "${MOVE_SINGLE_RELATIVE}" == "1" ]]; then
+  MOVE_ANCHOR_TIMESTEP="$(to_relative_timestep "${MOVE_ANCHOR_TIMESTEP:-}")"
   append_tag "move_rigid"
   EXTRA_EVAL_ARGS+=(
     --move_rigid_ids "${MOVE_RIGID_IDS}"
@@ -678,8 +721,12 @@ fi
 POSTFIX="${POSTFIX:-_eval_${APP_RENDER_TASK}}"
 VIDEO_OUTPUT_DIR="${VIDEO_OUTPUT_DIR:-${RUN_ROOT}/render/${APP_RENDER_TASK}/videos}"
 CALIBRATE_ENVMAP="${CALIBRATE_ENVMAP:-1}"
-EVAL_START_TIMESTEP="${START:-}"
-INSERT_MOTION_START_TIMESTEP="${INSERT_MOTION_START_TIMESTEP:-${MOTION_START_TIMESTEP:-${START:-}}}"
+EVAL_START_TIMESTEP="${START_REL:-}"
+# INSERT_MOTION_START_TIMESTEP/MOTION_START_TIMESTEP, if explicitly set, are absolute and
+# need conversion; falling back to START_REL (already relative) needs none.
+INSERT_MOTION_START_TIMESTEP="$(to_relative_timestep "${INSERT_MOTION_START_TIMESTEP:-${MOTION_START_TIMESTEP:-}}")"
+INSERT_MOTION_START_TIMESTEP="${INSERT_MOTION_START_TIMESTEP:-${START_REL:-}}"
+CALIBRATE_ENVMAP_TIMESTEP="$(to_relative_timestep "${CALIBRATE_ENVMAP_TIMESTEP:-}")"
 CALIBRATE_ENVMAP_TIMESTEP="${CALIBRATE_ENVMAP_TIMESTEP:-0}"
 CALIBRATE_ENVMAP_CAM_ID="${CALIBRATE_ENVMAP_CAM_ID:-${CAM_ID:-0}}"
 

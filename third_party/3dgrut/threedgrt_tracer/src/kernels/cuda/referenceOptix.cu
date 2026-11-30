@@ -119,7 +119,18 @@ extern "C" __global__ void __raygen__rg() {
     float rayHitsCount = 0.f;
 #endif
 
+    // BRDFusion (point-light shadow rays): a ray direction of length L > 100 encodes a bounded ray,
+    // t_max = L - 100 along the normalised direction (shadow rays that must stop before the light). Unit directions: unchanged.
+    float rayMaxT = 1e30f;
+    {
+        const float dirLen = sqrtf(rayDirection.x * rayDirection.x + rayDirection.y * rayDirection.y + rayDirection.z * rayDirection.z);
+        if (dirLen > 100.f) {
+            rayMaxT      = dirLen - 100.f;
+            rayDirection = make_float3(rayDirection.x / dirLen, rayDirection.y / dirLen, rayDirection.z / dirLen);
+        }
+    }
     float2 minMaxT       = intersectAABB(params.aabb, rayOrigin, rayDirection);
+    minMaxT.y            = fminf(minMaxT.y, rayMaxT);
     constexpr float epsT = 1e-9;
 
     float rayLastHitDistance = fmaxf(0.0f, minMaxT.x - epsT);

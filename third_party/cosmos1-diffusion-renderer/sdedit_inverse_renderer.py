@@ -85,6 +85,12 @@ Example usage:
         default=False,
         help="If True, save per-frame images in addition to videos",
     )
+    parser.add_argument(
+        "--save_npy",
+        type=str2bool,
+        default=False,
+        help="If True, also save the decoded uint8 frames losslessly as <clip>.<pass>.npy (T,H,W,3)",
+    )
 
     # Model settings
     parser.add_argument(
@@ -613,6 +619,9 @@ def main():
             video_save_quality=5,
         )
         log.info(f"Saved video to {video_save_path} ({time.time() - t_save:.1f}s)")
+
+        if args.save_npy:
+            np.save(output_dir / f"{clip_name}.{gbuf}.npy", refined_video)
 
         if args.save_image:
             frame_dir = output_dir / "gbuffer_frames" / clip_name / gbuf

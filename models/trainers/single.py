@@ -37,6 +37,9 @@ class SingleTrainer(BasicTrainer):
         self.gaussian_classes["Background"] = GSModelType.Background
      
         for class_name, model_cfg in self.model_config.items():
+            if model_cfg is None:
+                # disabled via config, e.g. `CamPose: null`
+                continue
             # update model config for gaussian classes
             if class_name in self.gaussian_classes:
                 model_cfg = self.model_config.pop(class_name)

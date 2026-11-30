@@ -8,16 +8,16 @@
 
 ## 2) Projects and Runtime
 - Project A: DriveStudio
-  - Path: `/project2/yi-ray/BRDFusion`
+  - Path: `<repo>`
   - Role in this phase: only assumed to provide input files in agreed folders.
 - Project B: DiffusionRenderer
-  - Path: `/project2/yi-ray/BRDFusion/third_party/cosmos1-diffusion-renderer`
+  - Path: `<repo>/third_party/cosmos1-diffusion-renderer`
   - Role in this phase: run SDEdit inverse/forward and produce outputs.
 - Runtime model:
   - Run each project from its own repo root.
   - Use separate conda envs via `conda run -n ...`.
   - For DiffusionRenderer execution, preferred cwd is:
-    - `/project2/yi-ray/BRDFusion/third_party/cosmos1-diffusion-renderer`
+    - `<repo>/third_party/cosmos1-diffusion-renderer`
   - Reason:
     - current scripts rely on `PYTHONPATH=$(pwd)` and in-repo imports like `cosmos_predict1...`.
   - Absolute path support:

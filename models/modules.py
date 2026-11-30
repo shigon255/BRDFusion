@@ -1,3 +1,4 @@
+import os
 import torch
 from typing import Optional, Tuple
 import logging
@@ -478,6 +479,18 @@ def srgb_to_rgb(img):
         raise TypeError("Unsupported input type. Supported types are numpy.ndarray and torch.Tensor.")
 
 # adapted from IRGS: https://github.com/fudan-zvg/IRGS
+def resample_latlong(img, H, W):
+    """Resample a lat-long map (h, w, 3) to (H, W). Downsampling is an area average (energy-preserving: a sun a few pixels
+    wide keeps its energy); upsampling stays bilinear (dr.texture at pixel centers). ENVMAP_RESAMPLE=bilinear restores
+    the old bilinear downsampling (which skips half the source pixels at 4x) to reproduce earlier numbers."""
+    h, w = img.shape[:2]
+    if os.environ.get("ENVMAP_RESAMPLE", "area") == "area" and h >= H and w >= W and (h, w) != (H, W):
+        out = F.adaptive_avg_pool2d(img.permute(2, 0, 1)[None], (H, W))[0].permute(1, 2, 0)
+    else:
+        out = dr.texture(img[None, ...].contiguous(), pixel_grid(W, H)[None, ...], filter_mode='linear')[0]
+    return out.clamp_min(1e-4).contiguous()
+
+
 class EnvLight_EQ(torch.nn.Module):
 
     def __init__(
@@ -520,8 +533,7 @@ class EnvLight_EQ(torch.nn.Module):
             # Resize latlong_img to match the envmap resolution
             target_h = self.resolution // 2
             target_w = self.resolution
-            texcoord = pixel_grid(target_w, target_h)
-            latlong_img = dr.texture(latlong_img[None, ...], texcoord[None, ...], filter_mode='linear')[0].clamp_min(1e-4)
+            latlong_img = resample_latlong(latlong_img, target_h, target_w)
             self.base = torch.nn.Parameter(latlong_img, requires_grad=True)
         else:
             self.base = torch.nn.Parameter(
@@ -1012,8 +1024,7 @@ class EnvLight_EQ(torch.nn.Module):
         latlong_img = self.load(path)
         target_h = self.resolution // 2
         target_w = self.resolution
-        texcoord = pixel_grid(target_w, target_h)
-        latlong_img = dr.texture(latlong_img[None, ...], texcoord[None, ...], filter_mode='linear')[0].clamp_min(1e-4)
+        latlong_img = resample_latlong(latlong_img, target_h, target_w)
         self.activated_prior_base = latlong_img
 
     def get_prior(self):
@@ -1025,8 +1036,7 @@ class EnvLight_EQ(torch.nn.Module):
         latlong_img = self.load(path)
         target_h = self.resolution // 2
         target_w = self.resolution
-        texcoord = pixel_grid(target_w, target_h)
-        latlong_img = dr.texture(latlong_img[None, ...], texcoord[None, ...], filter_mode='linear')[0].clamp_min(1e-4)
+        latlong_img = resample_latlong(latlong_img, target_h, target_w)
         if self.activation_name == 'sigmoid' or self.activation_name == 'exp':
             latlong_img = self.inv_activation(latlong_img)
         with torch.no_grad():
@@ -1941,6 +1951,23 @@ class EnvLight_SH_SG(torch.nn.Module):
         self.init_from_envmap(path)
 
 
+class AlbedoGain(nn.Module):
+    """One global multiplier g on the linear albedo used in PBR shading (rasterized albedo and its prior loss are
+    unchanged). g = exp(log_g), log_g initialised to 0. Enabled by adding model.AlbedoGain (type
+    models.modules.AlbedoGain, optim.all.lr) to the config; absent = no gain."""
+
+    def __init__(self, class_name: str, device: torch.device = torch.device("cuda"), init: float = 1.0, **kwargs):
+        super().__init__()
+        self.class_prefix = class_name + "#"
+        self.log_g = nn.Parameter(torch.tensor([float(np.log(init))], device=device))
+
+    def gain(self):
+        return torch.exp(self.log_g)
+
+    def get_param_groups(self):
+        return {self.class_prefix + "all": [self.log_g]}
+
+
 class AffineTransform(nn.Module):
     def __init__(
         self,
@@ -2013,6 +2040,7 @@ class CameraOptModule(torch.nn.Module):
         self.embeds = torch.nn.Embedding(n, 9)
         # Identity rotation in 6D representation
         self.register_buffer("identity", torch.tensor([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]))
+        self.ref_c2ws = None  # (n, 4, 4) poses the deltas were learned on, see set_reference_poses
         
         self.zero_init() # important for initialization !!
 
@@ -2033,6 +2061,10 @@ class CameraOptModule(torch.nn.Module):
             updated camtoworlds: (..., 4, 4)
         """
         assert camtoworlds.shape[:-2] == embed_ids.shape
+        if self.ref_c2ws is not None:
+            ref = self.ref_c2ws[embed_ids]
+            if not torch.equal(camtoworlds, ref):
+                return self(ref, embed_ids) @ torch.linalg.inv(ref) @ camtoworlds  # world-frame correction C = ref * delta * ref^-1
         batch_shape = camtoworlds.shape[:-2]
         pose_deltas = self.embeds(embed_ids)  # (..., 9)
         dx, drot = pose_deltas[..., :3], pose_deltas[..., 3:]
@@ -2043,6 +2075,36 @@ class CameraOptModule(torch.nn.Module):
         transform[..., :3, :3] = rot
         transform[..., :3, 3] = dx
         return torch.matmul(camtoworlds, transform)
+
+    def set_reference_poses(self, ref_c2ws: Tensor) -> None:
+        """Eval: apply the delta of image i to any pose other than ref_c2ws[i] as a world-frame correction, C * c2w,
+        so a view off the trajectory gets the same world shift as the trained view. The pose ref_c2ws[i] itself is unchanged by this."""
+        self.ref_c2ws = ref_c2ws.to(self.embeds.weight.device)
+
+    @torch.no_grad()
+    def interpolate_untrained(self, train_ids, num_cams: int, mode: str = "interp") -> None:
+        """Fill deltas of images never seen in training (e.g. test frames, left at zero)
+        by linear interpolation over frame index between the nearest train frames of the same camera
+        (mode interp; interp_so3 and spline: see utils/campose_interp.py).
+        img_idx = frame_idx * num_cams + cam_id."""
+        w = self.embeds.weight
+        train_ids = set(int(i) for i in train_ids)
+        for cam in range(num_cams):
+            ids = torch.arange(cam, w.shape[0], num_cams, device=w.device)
+            is_train = torch.tensor([int(i) in train_ids for i in ids], device=w.device)
+            if is_train.all() or not is_train.any():
+                continue
+            frames = torch.arange(len(ids), device=w.device, dtype=w.dtype)
+            tf, tw = frames[is_train].cpu().numpy(), w[ids[is_train]].cpu().numpy()
+            if mode != "interp":
+                from utils.campose_interp import predict_deltas
+                q = torch.nonzero(~is_train).flatten()
+                w[ids[q]] = torch.tensor(predict_deltas(mode, tf, tw, q.cpu().numpy()), device=w.device, dtype=w.dtype)
+                continue
+            for i in torch.nonzero(~is_train).flatten().tolist():
+                w[ids[i]] = torch.tensor(
+                    [np.interp(i, tf, tw[:, d]) for d in range(w.shape[1])], device=w.device, dtype=w.dtype
+                )
 
     def get_param_groups(self):
         return {

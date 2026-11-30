@@ -243,6 +243,7 @@ def extract_images(
     dry_run: bool = False,
     resize_width: int | None = None,
     resize_height: int | None = None,
+    start_number: int = 0,
 ) -> None:
     if not dry_run:
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -255,7 +256,7 @@ def extract_images(
         "-i",
         str(video_path),
         "-start_number",
-        "0",
+        str(start_number),
     ]
     if resize_width and resize_height:
         cmd.extend(["-vf", f"scale={resize_width}:{resize_height}"])
@@ -358,6 +359,12 @@ def run_inverse(args: argparse.Namespace) -> None:
     values, mode = resolve_sdedit_values(args)
     selected_passes = resolve_inverse_passes(args.intrinsics)
     inputs = build_inverse_inputs(args, selected_passes)
+    if getattr(args, "lossless", False):
+        # default lossless in-process path (pad layout, residual, float chunk merge, PNG prior output); --lossy = old path
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from genrefine_lossless import run_lossless_inverse
+        run_lossless_inverse(args, values, mode, selected_passes, inputs, CAM_ID)
+        return
     frame_count = validate_same_frame_count([inputs["rgb"]] + [inputs[p] for p in selected_passes])
     fps = int(read_video_fps(inputs["rgb"]))
     starts = sliding_window_starts(frame_count, args.chunk_size, args.overlap)
@@ -491,6 +498,7 @@ def run_inverse(args: argparse.Namespace) -> None:
                 dry_run=args.dry_run,
                 resize_width=args.post_resize_width,
                 resize_height=args.post_resize_height,
+                start_number=args.start_frame_offset,
             )
 
         log(f"Completed inverse outputs: {final_root}")
@@ -696,6 +704,18 @@ def build_parser() -> argparse.ArgumentParser:
     inv.add_argument("--normalize_normal", action=argparse.BooleanOptionalAction, default=True)
     inv.add_argument("--save_chunk_images", action=argparse.BooleanOptionalAction, default=False)
     inv.add_argument(
+        "--start_frame_offset",
+        type=int,
+        default=0,
+        help=(
+            "Absolute scene frame number of the input videos' first frame. The final "
+            "refined-intrinsic images are extracted from video (ffmpeg has no notion of "
+            "the source dataset's frame numbering) and are consumed as prior_dirs, which "
+            "the training dataset loader indexes by absolute frame number -- this offsets "
+            "the extracted filenames (via ffmpeg -start_number) to match."
+        ),
+    )
+    inv.add_argument(
         "--intrinsics",
         type=str,
         nargs="+",
@@ -703,6 +723,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="Subset of intrinsics to process (aliases allowed: albedo/basecolor, normalized_depth/depth)",
     )
     add_common_args(inv, forward=False)
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from genrefine_lossless import add_lossless_args
+    add_lossless_args(inv)
 
     fwd = subparsers.add_parser("forward", help="Run forward SDEdit workflow")
     fwd.add_argument("--input_root", type=str, default="pbr_refinement/raw_render")

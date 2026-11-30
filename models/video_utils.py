@@ -6,6 +6,19 @@ import logging
 import imageio
 import imageio.v3 as iio
 
+# Video encoding used for every saved mp4. imageio's default (quality=5 -> libx264 crf 25, yuv420p)
+# costs ~-0.13 dB / +0.011 LPIPS per encode on rendered frames and caps GT at 36.6 dB; quality=9 (crf 5)
+# keeps the video playable (yuv420p, High profile) at 41.7 dB / LPIPS 0.004. Set DS_VIDEO_QUALITY=10
+# and DS_VIDEO_PIXFMT=yuv444p for a fully lossless (but not browser-playable) file.
+VIDEO_WRITER_KWARGS = dict(
+    quality=int(os.environ.get("DS_VIDEO_QUALITY", 9)),
+    pixelformat=os.environ.get("DS_VIDEO_PIXFMT", "yuv420p"),
+)
+
+
+def get_video_writer(path: str, fps: int):
+    return imageio.get_writer(path, mode="I", fps=fps, macro_block_size=1, **VIDEO_WRITER_KWARGS)  # no silent resize to a multiple of 16
+
 import torch
 from torch import Tensor
 from torch.nn import functional as F
@@ -895,8 +908,8 @@ def render_novel_views(trainer, render_data: list, save_path: str, fps: int = 30
     """
     trainer.set_eval()  
     
-    writer = imageio.get_writer(save_path, mode='I', fps=fps)
-    pbr_writer = imageio.get_writer(save_path.replace('.mp4', '_pbr.mp4'), mode='I', fps=fps)
+    writer = get_video_writer(save_path, fps)
+    pbr_writer = get_video_writer(save_path.replace('.mp4', '_pbr.mp4'), fps)
     
     with torch.no_grad():
         for frame_data in render_data:
@@ -950,7 +963,7 @@ def save_concatenated_videos(
         return_frame_id = 0
     else:
         return_frame_id = num_timestamps // 2
-        writer = imageio.get_writer(save_pth, mode="I", fps=fps)
+        writer = get_video_writer(save_pth, fps)
     
     for i in trange(num_timestamps, desc="saving video", dynamic_ncols=True):
         merged_list = []
@@ -1044,7 +1057,7 @@ def save_seperate_videos(
         if num_timestamps == 1:  # it's an image
             writer = imageio.get_writer(tmp_save_pth, mode="I")
         else:
-            writer = imageio.get_writer(tmp_save_pth, mode="I", fps=fps)
+            writer = get_video_writer(tmp_save_pth, fps)
         if "mask" not in key and "normalized_depths" not in key:
             if key not in render_results or len(render_results[key]) == 0:
                 continue

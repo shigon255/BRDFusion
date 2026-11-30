@@ -1,5 +1,7 @@
+# synthetic dynamic city scenes, one camera: data/synthetic/<scene>/<light>/.
+# Rigid instances, dynamic masks, SMPL fits and a LiDAR simulated from the rendered depth are loaded as for Waymo.
 data:
-  data_root: data/self/path1_fixed_tree_gamma_full
+  data_root: data/synthetic/synthetic_s1
   dataset: self
   scene_idx: qwantani_moon_noon_puresky_4k
   start_timestep: 0
@@ -16,19 +18,19 @@ data:
     load_gt_sky_mask: False
     gt_sky_mask_dir: gt_sky_mask
     gt_sky_mask_ext: png
-    load_dynamic_mask: False
+    load_dynamic_mask: True
     load_shading_map: False
     load_shadow_mask: False
     load_road_mask: False
     load_only_calibrations: False
     load_images_only: False
-    load_objects: False
-    load_smpl: False
+    load_objects: True
+    load_smpl: True
     load_priors: True
     load_materials: True
     load_gt_intrinsic: False
     load_relighted_rgb: False
-    relighted_scene_idx: qwantani_moon_noon_puresky_4k_rot90
+    relighted_scene_idx: null
     gt_intrinsic_dirs:
       normal: normal
       albedo: albedo
@@ -43,27 +45,35 @@ data:
     gt_depth_dir: depth
     gt_depth_ext: exr
     prior_type: dr
-    prior_dirs:
-      normal: null
-      mono_depth: null
-      albedo: null
-      roughness: null
-      metallic: null
     external_source:
       enable: False
-      data_root: data/self/path1-3-calib_fixed_tree_gamma_full
-      scene_idx: qwantani_moon_noon_puresky_4k
-      relighted_scene_idx: qwantani_moon_noon_puresky_4k_rot90
+      # When enabled, this scene is loaded in parallel and can be selected via active_source.
+      data_root: null
+      scene_idx: null
+      relighted_scene_idx: null
+      # Choose which source `get_image()` returns: `primary` (default) or `external`.
       active_source: primary
     sampler:
       buffer_downscale: 8
       buffer_ratio: 0.5
       start_enhance_weight: 3
   lidar_source:
-    type: datasets.waymo.waymo_sourceloader.WaymoLiDARSource
-    load_lidar: False
+    type: datasets.self.self_sourceloader.SelfLiDARSource
+    load_lidar: True
     only_use_top_lidar: False
     truncated_max_range: 80
     truncated_min_range: -2
     lidar_downsample_factor: 4
     lidar_percentile: 0.02
+
+# The Blender renders use the Standard view transform (piecewise sRGB), and the GT depth goes beyond the 80 m default cut-off.
+trainer:
+  render:
+    gamma_curve: srgb
+  losses:
+    depth:
+      upper_bound: 200
+
+# Synthetic poses are exact: no per-image pose optimization (tools/train.py refuses it unless --allow_campose_synthetic).
+model:
+  CamPose: null

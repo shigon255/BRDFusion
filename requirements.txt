@@ -1,5 +1,5 @@
 omegaconf
-torchmetrics
+torchmetrics==1.7.2  # metric scripts match the reported numbers with this version
 fire
 hydra-core
 addict
@@ -15,7 +15,7 @@ viser
 
 imageio
 imageio-ffmpeg
-scikit-image
+scikit-image==0.25.2
 scikit-learn
 opencv-python
 
@@ -46,3 +46,5 @@ lpips
 
 # chumpy
 git+https://github.com/mattloper/chumpy@9b045ff5d6588a24a0bab52c83f032e2ba433e17
+pillow==11.2.1
+# gsplat is installed separately (see README): v1.3.0, the version the released checkpoints were trained with

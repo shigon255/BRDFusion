@@ -20,10 +20,12 @@ trainer:
     gamma: 2.2 # gamma value for gamma correction
     gamma_activation_name: relu # activation name for gamma correction
     freeze_geometry: false # whether to freeze geometry during training
+    freeze_geometry_keep: [] # with freeze_geometry: geometry keys left trainable (e.g. [opacity])
     freeze_material: false # whether to freeze material during training
     freeze_envmap: false # whether to freeze environment map during training
     use_affine: false # whether to use affine transformation for rendering
     rou_met_srgb: false # whether to do gamma correction for roughness and metallic
+    pbr_clip_mode: soft # clip of pbr_color / pbr_transport: soft (soft_clip, tau 0.9) or hard (straight-through min(x, 1), used by the released models)
   tracer: # 3dgrt tracer 
     use_pbr: false # whether to use pbr rendering
     direct_light_mode: envmap # envmap (default/original) or point_lights

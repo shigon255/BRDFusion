@@ -28,7 +28,7 @@ MODE="${MODE:-median}"
 CAM_IDS="${CAM_IDS:-0}"
 SEEDS="${SEEDS:-0 37 71}"
 RESIZE_METHODS="${RESIZE_METHODS:-crop}"
-DATASET_CONFIG="${DATASET_CONFIG:-self/brdfusion_1cam}"
+DATASET_CONFIG="${DATASET_CONFIG:-self/synthetic_1cam}"
 
 cam_tag_for_id() {
   case "$1" in

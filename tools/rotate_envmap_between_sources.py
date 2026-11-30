@@ -174,7 +174,7 @@ def main():
     primary_dir = primary_dir / (primary_dir.norm() + 1e-8)
     external_dir = external_dir / (external_dir.norm() + 1e-8)
 
-    # Keep same convention as existing rotate_hdr_envmap.py
+    # Keep same convention as existing scripts/envmap/rotate_hdr_envmap.py
     to_opengl = torch.tensor([[1, 0, 0], [0, 0, 1], [0, -1, 0]], dtype=torch.float32, device=device)
     primary_dir_gl = to_opengl @ primary_dir
     external_dir_gl = to_opengl @ external_dir

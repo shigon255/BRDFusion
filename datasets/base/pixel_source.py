@@ -500,7 +500,7 @@ class CameraData(object):
                 assert len(mono_depth.shape) == 2, "Depth must be (H, W)"
                 assert mono_depth.dtype == np.float32 or mono_depth.dtype == np.float64, "Depth must be float32 or float64"
                 mono_depth = resize_depth_scipy(mono_depth, self.load_size[0], self.load_size[1], order=1)
-            elif fname.endswith("jpg"):
+            elif fname.endswith(("jpg", "png")):
                 mono_depth = imageio.imread(fname)
                 w, h = self.load_size[1], self.load_size[0]
                 mono_depth = np.array(Image.fromarray(mono_depth).resize((w, h), resample=Image.BILINEAR)).astype(np.float32) / 255.0

@@ -30,6 +30,10 @@ CAM_IDS="${CAM_IDS:-0}"
 SEEDS="${SEEDS:-0 37 71}"
 RESIZE_METHODS="${RESIZE_METHODS:-crop}"
 DATASET_CONFIG="${DATASET_CONFIG:-waymo/brdfusion_1cam}"
+# Must match the START_FRAME used for scripts/priors/run_dl_waymo.sh (step 2) so
+# view_times line up with the (start_frame, start_frame+interval, ...) timesteps
+# that were actually sampled/predicted.
+START_FRAME="${START_FRAME:-0}"
 
 # shellcheck disable=SC2206
 cams=( ${CAM_IDS} )
@@ -40,7 +44,8 @@ resize_methods=( ${RESIZE_METHODS} )
 
 view_times=()
 for ((t=0; t<NUM_TIMESTEPS; t+=INTERVAL)); do
-  frame_id="$(printf "%03d" "${t}")"
+  abs_t=$((t + START_FRAME))
+  frame_id="$(printf "%03d" "${abs_t}")"
   for cam in "${cams[@]}"; do
     view_times+=("${frame_id}_${cam}")
   done

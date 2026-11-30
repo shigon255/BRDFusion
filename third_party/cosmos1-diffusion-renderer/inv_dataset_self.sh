@@ -1,17 +1,17 @@
 #!/bin/bash
 # Script for inverse rendering on self-captured dataset (gamma_full layout)
-# Dataset path: /project2/yi-ray/BRDFusion/data/self/<path>
+# Dataset path: <repo>/data/self/<path>
 # Each scene has 3 cameras (Camera_Center, Cam_Left, Cam_Right)
 # RGB images are stored in {scene}/images/ with naming XXX_Y.png (0-based frame, camera index)
 # Supports both short sequences (<57 frames, padded) and long sequences (>=57 frames, sliding window)
 
 # Usage:
 # # process all scenes under path1_tree_gamma_full
-# bash /project2/yi-ray/BRDFusion/third_party/cosmos1-diffusion-renderer/inv_dataset_self.sh "" path1_tree_gamma_full
+# bash <repo>/third_party/cosmos1-diffusion-renderer/inv_dataset_self.sh "" path1_tree_gamma_full
 # # process one scene under path1_tree_gamma_full
-# bash /project2/yi-ray/BRDFusion/third_party/cosmos1-diffusion-renderer/inv_dataset_self.sh sunny_rose_garden_4k path1_tree_gamma_full
+# bash <repo>/third_party/cosmos1-diffusion-renderer/inv_dataset_self.sh sunny_rose_garden_4k path1_tree_gamma_full
 # # process only first 40 timesteps for one scene
-# bash /project2/yi-ray/BRDFusion/third_party/cosmos1-diffusion-renderer/inv_dataset_self.sh sunny_rose_garden_4k path1_tree_gamma_full 40
+# bash <repo>/third_party/cosmos1-diffusion-renderer/inv_dataset_self.sh sunny_rose_garden_4k path1_tree_gamma_full 40
 # set -e
 
 # Sliding window function for long sequences
