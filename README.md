@@ -757,7 +757,7 @@ This research was funded by the National Science and Technology Council, Taiwan,
 If you find BRDFusion useful for your research, please consider citing:
 
 ```bibtex
-@article{liu2026brdfusionphysicsmeetsgeneration,
+@article{brdfusion,
   title={BRDFusion: Physics Meets Generation for Urban Scene Inverse Rendering},
   author={Liu, Yi-Ruei and Lee, Jie-Ying and Huang, Zheng-Hui and Liu, Yu-Lun and Lin, Chih-Hao},
   year={2026},
