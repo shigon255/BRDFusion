@@ -26,10 +26,11 @@
 BRDFusion combines physics-based inverse rendering with generative modeling for high-quality urban scene relighting. It decomposes urban videos into geometry, materials, and HDR lighting for novel-view rendering, relighting, and scene-edit applications.
 
 
-<!-- <a id="news"></a>
+<a id="news"></a>
 ## 📰 News
-- 2026/12/1: Updated the method and the dataset. The plain SDEdit output is blurry because of the VAE encode-decode, so Gen. Render now adds the VAE residual to the PBR rendering instead of using the SDEdit output directly; the same residual is applied in Generative Refinement. The original synthetic dataset contained static scenes only; it is replaced by 6 dynamic urban scenes with moving vehicles and pedestrians. All checkpoints were retrained.
-- 2026/6/7: Code Release. -->
+
+- **2026/12/1**: Updated the method and the dataset. The plain SDEdit output is blurry because of the VAE encode-decode round trip, so Gen. Render now adds the VAE residual to the PBR rendering instead of using the SDEdit output directly. The same residual is applied in Generative Refinement. The original synthetic dataset contained only static scenes; we replaced it with 6 dynamic urban scenes with moving vehicles and pedestrians. All checkpoints were retrained.
+- **2026/6/7**: Code release.
 
 <!-- 
 <a id="what-you-can-do"></a>
