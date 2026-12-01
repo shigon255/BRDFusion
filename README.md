@@ -29,7 +29,7 @@ BRDFusion combines physics-based inverse rendering with generative modeling for 
 <a id="news"></a>
 ## 📰 News
 
-- **2026/12/1**: Updated the method and the dataset. The plain SDEdit output is blurry because of the VAE encode-decode round trip, so Gen. Render now adds the VAE residual to the PBR rendering instead of using the SDEdit output directly. The same residual is applied in Generative Refinement. The original synthetic dataset contained only static scenes; we replaced it with 6 dynamic urban scenes with moving vehicles and pedestrians. All checkpoints were retrained.
+- **2026/12/1**: Updated the method and the dataset. The plain SDEdit output is blurry because of the VAE encode-decode round trip, so Gen. Render now adds the VAE residual to the PBR rendering instead of using the SDEdit output directly. The same residual is applied in Generative Refinement. The original synthetic dataset contained only static scenes, so we replaced it with 6 dynamic urban scenes with moving vehicles and pedestrians. All checkpoints were retrained.
 - **2026/6/7**: Code release.
 
 <!-- 
