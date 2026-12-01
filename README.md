@@ -172,14 +172,17 @@ data/synthetic/synthetic_s<k>/
   syferfontein_1d_clear_puresky_4k_az270/
   NightSkyHDRI001_8K_HDR_lights_sl030_cars_noemit/ # night scene with local lights (frames 0..50)
 ```
+<details>
+<summary>dataset details</summary>
 
-The training-light directory holds everything the loader needs: `images/`, camera poses and intrinsics, `instances/` (rigid tracks and SMPL fits), `dynamic_masks/`, `sky_masks/` (SegFormer), `gt_sky_mask/`, the GT G-buffers (`albedo/`, `roughness/`, `metallic/`, `normal/`, `depth/`), the LiDAR simulated from the rendered depth (`lidar/`, `lidar_meta/`, `lidar_pose/`, `objects/`, `timestamps.txt`), the environment map, and the DiffusionRenderer priors of frames 0..50 (`diffusion_renderer_<attr>_1cam_51steps_multiseed5/`). The relighting directories hold only the light-dependent files: `images/`, poses, intrinsics, the environment map, `lighting.json` (HDRI rotation), and `local_lights.json` (the night lights). Evaluation reads only their `images/`. To make every light directory a complete scene directory (e.g. to train under another light), link the shared folders:
+The training-light directory holds everything the loader needs: `images/`, camera poses and intrinsics, `instances/` (rigid tracks and SMPL fits), `dynamic_masks/`, `sky_masks/` (SegFormer), `gt_sky_mask/`, the GT G-buffers (`albedo/`, `roughness/`, `metallic/`, `normal/`, `depth/`), the LiDAR simulated from the rendered depth (`lidar/`, `lidar_meta/`, `lidar_pose/`, `objects/`, `timestamps.txt`), the environment map, and the DiffusionRenderer priors of frames 0..50 (`diffusion_renderer_<attr>_1cam_51steps_multiseed5/`). The relighting directories hold only the light-dependent files: `images/`, poses, intrinsics, the environment map, `lighting.json` (HDRI rotation), and `local_lights.json` (the night lights). Evaluation reads only their `images/`. 
+The night scene covers frames 0..50 and is rendered without visible light emitters; its street-lamp and headlight parameters are in `local_lights.json`.
+</details>
+To make every light directory a complete scene directory (e.g. to train under another light), link the shared folders:
 
 ```bash
 bash scripts/data/link_synthetic_shared.sh data/synthetic
 ```
-
-The night scene covers frames 0..50 and is rendered without visible light emitters; its street-lamp and headlight parameters are in `local_lights.json`.
 
 **Waymo Open Dataset.** We do not redistribute Waymo data. Download and preprocess the scenes yourself with [Waymo Scenes Processing](#waymo-scenes-processing). The released checkpoints use scenes `003`, `019`, `114`, `172`, `703` (frames 0..50) and `049` (frames 100..150).
 
@@ -498,7 +501,7 @@ Application renders are written under the render folder associated with the chec
 | Step | What it does |
 | --- | --- |
 | `train_stage1a` | Volume Rendering Stage on the initial DiffusionRenderer priors (30k iterations) |
-| `gen_refine_intrinsics` | Generative Refinement: render the material maps of Stage 1a, refine albedo / roughness / metallic with the DiffusionRenderer inverse model (SDEdit from sigma 17, VAE residual, seed 1000) |
+| `gen_refine_intrinsics` | Generative Refinement: render the material maps of Stage 1a, refine albedo / roughness / metallic with the DiffusionRenderer inverse model |
 | `train_stage1b` | Volume Rendering Stage again, from scratch, on the refined material priors (30k iterations) |
 | `train_stage2_light` | Physically-Based Inverse Rendering Stage: environment map only, geometry and materials frozen (5k iterations) |
 | `train_stage3_finetune` | Joint Refinement Stage (20k iterations) |
