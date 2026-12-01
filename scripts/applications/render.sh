@@ -350,6 +350,7 @@ fi
 
 # Dynamic insertion.
 INSERT_ASSET="${INSERT_ASSET:-}"
+INSERT_PLY="${INSERT_PLY:-}"  # rigid Gaussian PLY, e.g. a mesh converted with tools/mesh_to_gaussians.py
 INSERT_SPEC="${INSERT_SPEC:-}"
 ASSET_SPEC="${ASSET_SPEC:-}"
 RENDER_INSERTED_ONLY="${RENDER_INSERTED_ONLY:-0}"
@@ -367,6 +368,29 @@ fi
 if [[ -n "${INSERT_ASSET}" && -n "${INSERT_SPEC}" ]]; then
   echo "[ERR] Use either INSERT_ASSET for one object or INSERT_SPEC for multiple objects, not both." >&2
   exit 1
+fi
+
+if [[ -n "${INSERT_PLY}" ]]; then
+  # one rigid object (Gaussian PLY with albedo / roughness / metallic), placed relative to an anchor camera like INSERT_ASSET
+  [[ -f "${INSERT_PLY}" ]] || { echo "[ERR] INSERT_PLY does not exist: ${INSERT_PLY}" >&2; exit 1; }
+  PLY_ANCHOR_TIMESTEP="$(to_relative_timestep "${INSERT_ANCHOR_TIMESTEP:-${ANCHOR_TIMESTEP:-}}")"
+  PLY_ANCHOR_TIMESTEP="${PLY_ANCHOR_TIMESTEP:-${START_REL:-0}}"
+  PLY_LEGACY_UP_M="$(${PYTHON_BIN} -c 'import sys; print(-float(sys.argv[1]))' "${INSERT_UP_M:-0.0}")"
+  ply_stem="$(basename "${INSERT_PLY}")"
+  append_tag "insert_$(safe_tag "${ply_stem%.*}")"
+  EXTRA_EVAL_ARGS+=(
+    --insert_rigid_ply "${INSERT_PLY}"
+    --insert_anchor_timestep "${PLY_ANCHOR_TIMESTEP}"
+    --insert_cam_id "${INSERT_ANCHOR_CAM_ID:-0}"
+    --insert_forward_m "${INSERT_FORWARD_M:-8.0}"
+    --insert_right_m "${INSERT_RIGHT_M:-0.0}"
+    --insert_up_m "${PLY_LEGACY_UP_M}"
+    --insert_yaw_deg "${INSERT_YAW_DEG:-0.0}"
+    --insert_pitch_up_deg "${INSERT_PITCH_UP_DEG:-${PITCH_UP_DEG:-0.0}}"
+    --insert_roll_left_deg "${INSERT_ROLL_LEFT_DEG:-${ROLL_LEFT_DEG:-0.0}}"
+    --insert_scale_mode manual
+    --insert_manual_scale "${INSERT_SCALE:-1.0}"
+  )
 fi
 
 if [[ -n "${INSERT_ASSET}" || -n "${INSERT_SPEC}" ]]; then

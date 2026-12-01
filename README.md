@@ -28,7 +28,7 @@ BRDFusion combines physics-based inverse rendering with generative modeling for 
 
 <!-- <a id="news"></a>
 ## 📰 News
-
+- 2026/12/1: Updated the method and the dataset. The plain SDEdit output is blurry because of the VAE encode-decode, so Gen. Render now adds the VAE residual to the PBR rendering instead of using the SDEdit output directly; the same residual is applied in Generative Refinement. The original synthetic dataset contained static scenes only; it is replaced by 6 dynamic urban scenes with moving vehicles and pedestrians. All checkpoints were retrained.
 - 2026/6/7: Code Release. -->
 
 <!-- 
@@ -209,7 +209,7 @@ The `evaluate` stage reproduces the released results of a trained (or staged) ch
 
 1. **PBR render** of the test views under the reconstructed light and, for the synthetic scenes, under the three daytime relighting targets and the night scene. The night render adds the street lights and car lights of `local_lights.json`.
 2. **Raster G-buffers** of every frame (16-bit), the condition of Gen. Render.
-3. **Gen. Render**: SDEdit with the DiffusionRenderer forward model, starting from the PBR video, with the VAE residual and seed 1000. Clips longer than 57 frames use sliding windows with stride 7. The start noise is sigma 0.32 for synthetic novel views, 25.9 for synthetic daytime relighting, 2.33 for synthetic night relighting and Waymo novel views, and 6.75 for Waymo relighting (`evaluate.extra_relights` in the Waymo preset).
+3. **Gen. Render**: SDEdit with the DiffusionRenderer forward model, starting from the PBR video, with the VAE residual. Clips longer than 57 frames use sliding windows with stride 7.
 4. **Metrics** on non-sky pixels of the test frames (10, 20, 30, 40, 50 of the training window): PSNR, SSIM, and LPIPS for novel views and relighting, plus albedo si-PSNR, roughness and metallic RMSE, and normal angular error on the synthetic scenes.
 
 Synthetic scenes:
@@ -277,6 +277,7 @@ The application renderer applies relighting, camera-path changes, local lights, 
 | Local lights | `LOCAL_LIGHT_CONFIG` or `POINT_LIGHTS_FILE` | Add point lights or imported scene lights. |
 | Headlights | `HEADLIGHTS=1` and headlight offset/intensity settings | Add camera-relative lights for driving scenarios. |
 | Dynamic object edits | `INSERT_*`, `MOVE_*`, `DELETE_*`, or JSON specs | Insert, move, scale, rotate, or remove dynamic objects. |
+| Mesh insertion | `INSERT_PLY` (from `tools/mesh_to_gaussians.py`) | Insert a glTF/GLB mesh with PBR materials. |
 | Debug renders | `NO_PBR=1`, `PRINT_CMD=1` | Check geometry, camera paths, and generated commands. |
 
 <details>
@@ -411,6 +412,23 @@ INSERT_SCALE=1.0 \
 scripts/applications/render.sh
 ```
 
+Insert a mesh object (e.g. a car from a glTF/GLB file). First convert the mesh and its PBR materials (base colour, roughness, metallic) into a Gaussian PLY, then insert it with `INSERT_PLY`; it is placed with the same `INSERT_*` variables as above (`INSERT_UP_M` is negative below the anchor camera) and casts ray-traced shadows under the target lighting:
+
+```bash
+python tools/mesh_to_gaussians.py /path/to/car.glb /path/to/car.ply   # --yaw 180 if it faces backwards, --recolor "Paint=0.8,0.8,0.8" to repaint
+
+CKPT=/path/to/checkpoint_final.pth \
+INSERT_PLY=/path/to/car.ply \
+INSERT_ANCHOR_TIMESTEP=20 \
+INSERT_FORWARD_M=15.0 \
+INSERT_RIGHT_M=-4.0 \
+INSERT_UP_M=-1.7 \
+INSERT_YAW_DEG=180 \
+INSERT_SCALE=1.0 \
+NEW_ENVMAP=/path/to/target_envmap.exr \
+scripts/applications/render.sh
+```
+
 Insert multiple objects from a JSON spec:
 
 ```bash
@@ -541,7 +559,7 @@ DATA_ROOT=data/waymo/processed/training SEGFORMER_PATH=/path/to/SegFormer SCENES
 
 ### 3. DiffusionRenderer priors
 
-The released models use the DiffusionRenderer inverse model on the 51 training frames of the front camera, as one 57-frame clip, averaged over 5 seeds (1000 to 1004):
+The released models use the DiffusionRenderer inverse model on the 51 training frames of the front camera, as one 57-frame clip, averaged over 5 seeds:
 
 ```bash
 SCENE_DIR=data/waymo/processed/training/003 scripts/priors/run_dr_1cam.sh
