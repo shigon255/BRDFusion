@@ -20,7 +20,7 @@
 </div>
 
 <div align="center">
-  <img src="./assets/teaser_v3.png" alt="BRDFusion teaser" width="95%">
+  <img src="./assets/teaser.png" alt="BRDFusion teaser" width="95%">
 </div>
 
 BRDFusion combines physics-based inverse rendering with generative modeling for high-quality urban scene relighting. It decomposes urban videos into geometry, materials, and HDR lighting for novel-view rendering, relighting, and scene-edit applications.
